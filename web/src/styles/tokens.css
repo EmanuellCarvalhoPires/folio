@@ -1,0 +1,90 @@
+:root,
+[data-theme="light"] {
+  --folio-bg: #F2F5F8;
+  --folio-surface: #FFFFFF;
+  --folio-elevated: #F8FAFC;
+  --folio-subtle: #EBF0F5;
+  --folio-text: #0F172A;
+  --folio-text-sec: #334155;
+  --folio-muted: #526275;
+  --folio-line: #D8E1EA;
+  --folio-line-strong: #BCC8D6;
+
+  --folio-accent: #0D6E6B;
+  --folio-accent-hover: #0A5855;
+  --folio-accent-soft: #E6F5F4;
+  --folio-accent-text: #0A5855;
+  --folio-on-accent: #FFFFFF;
+
+  --folio-receita: #157347;
+  --folio-receita-soft: #EAF7F0;
+  --folio-despesa: #B91C1C;
+  --folio-despesa-soft: #FEF2F2;
+  --folio-aviso: #9A5B00;
+  --folio-aviso-soft: #FFF7E6;
+  --folio-ia: #5B4CE6;
+  --folio-ia-soft: #F1EFFE;
+
+  --bank-nubank: #6A11B3;
+  --bank-nubank-soft: #F4ECFD;
+  --bank-itau: #A84400;
+  --bank-itau-soft: #FFF5EB;
+  --bank-picpay: #0D7D47;
+  --bank-picpay-soft: #E7F9F0;
+  --bank-mp: #0069A8;
+  --bank-mp-soft: #E6F5FD;
+  --bank-wallet: #334155;
+  --bank-wallet-soft: #EBF0F5;
+
+  --folio-font: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --folio-r-sm: 8px;
+  --folio-r-md: 12px;
+  --folio-r-lg: 16px;
+  --folio-r-pill: 999px;
+
+  --folio-shadow-card: 0 10px 24px rgba(15, 23, 42, 0.13);
+  --folio-shadow-card-hover: 0 16px 32px rgba(15, 23, 42, 0.22);
+  --folio-shadow-overlay: 0 20px 44px rgba(15, 23, 42, 0.18);
+}
+
+[data-theme="dark"] {
+  --folio-bg: #0D1218;
+  --folio-surface: #151D26;
+  --folio-elevated: #1D2733;
+  --folio-subtle: #232F3E;
+  --folio-text: #EDF2F7;
+  --folio-text-sec: #CBD5E1;
+  --folio-muted: #94A3B8;
+  --folio-line: #273444;
+  --folio-line-strong: #364659;
+
+  --folio-accent: #38B8AE;
+  --folio-accent-hover: #53CCC2;
+  --folio-accent-soft: #123234;
+  --folio-accent-text: #6EE0D6;
+  --folio-on-accent: #071E1D;
+
+  --folio-receita: #5CD69C;
+  --folio-receita-soft: #112E22;
+  --folio-despesa: #F88B8B;
+  --folio-despesa-soft: #34171A;
+  --folio-aviso: #F2C464;
+  --folio-aviso-soft: #33260D;
+  --folio-ia: #A79BFF;
+  --folio-ia-soft: #201C3D;
+
+  --bank-nubank: #C084FC;
+  --bank-nubank-soft: #26143D;
+  --bank-itau: #FBA054;
+  --bank-itau-soft: #331F0E;
+  --bank-picpay: #4AE396;
+  --bank-picpay-soft: #0E2D1E;
+  --bank-mp: #4CC3FF;
+  --bank-mp-soft: #0D273B;
+  --bank-wallet: #94A3B8;
+  --bank-wallet-soft: #243040;
+
+  --folio-shadow-card: 0 12px 28px rgba(0, 0, 0, 0.42);
+  --folio-shadow-card-hover: 0 18px 36px rgba(0, 0, 0, 0.56);
+  --folio-shadow-overlay: 0 24px 48px rgba(0, 0, 0, 0.62);
+}

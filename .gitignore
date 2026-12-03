@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+data/*.sqlite
+data/*.sqlite-*
+.env
+.env.local
+*.log
+.DS_Store
+desktop/src-tauri/target/
+android/.gradle/
+android/app/build/

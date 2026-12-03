@@ -1,0 +1,23 @@
+{
+  "name": "folio-monorepo",
+  "version": "2.0.0",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,green \"npm --workspace=server run dev\" \"npm --workspace=web run dev\"",
+    "dev:server": "npm --workspace=server run dev",
+    "dev:web": "npm --workspace=web run dev",
+    "build": "npm --workspace=shared run build && npm --workspace=web run build && npm --workspace=server run build",
+    "start": "node server/dist/index.js",
+    "test": "npm --workspace=shared run test && npm --workspace=server run test",
+    "typecheck": "npm --workspace=shared run typecheck && npm --workspace=server run typecheck && npm --workspace=web run typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3"
+  }
+}
