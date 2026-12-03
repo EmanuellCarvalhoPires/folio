@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 
-const JWT_SECRET = process.env.JWT_SECRET || "folio-dev-secret-change-in-production-32chars";
+const JWT_SECRET = process.env.JWT_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
 
 export function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString("hex")}`;

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "./index.js";
-import { DEMO_EMAIL, DEMO_MCP_TOKEN, DEMO_PASSWORD } from "./seed.js";
+import { DEMO_EMAIL, DEMO_PASSWORD } from "./seed.js";
 
 test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs conta corrente) e ADR-0005 (trava IA)", async () => {
   const { app } = await createApp({ databaseUrl: "sqlite::memory:", seedDemo: true });
@@ -48,10 +48,19 @@ test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs co
   assert.equal(walletFail.statusCode, 400);
 
   // 5. ADR-0005: MCP exige livro; cria lançamento livre; trava alteração após correção humana
+  const minted = await app.inject({
+    method: "POST",
+    url: "/api/mcp/tokens",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { label: "Grok Bot" },
+  });
+  assert.equal(minted.statusCode, 201);
+  const mcpToken = minted.json().rawToken as string;
+
   const mcpNoBook = await app.inject({
     method: "POST",
     url: "/mcp",
-    headers: { authorization: `Bearer ${DEMO_MCP_TOKEN}` },
+    headers: { authorization: `Bearer ${mcpToken}` },
     payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "resumo_mes", arguments: {} } },
   });
   assert.equal(mcpNoBook.json().result.isError, true);
@@ -59,7 +68,7 @@ test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs co
   const mcpCreate = await app.inject({
     method: "POST",
     url: "/mcp",
-    headers: { authorization: `Bearer ${DEMO_MCP_TOKEN}` },
+    headers: { authorization: `Bearer ${mcpToken}` },
     payload: {
       jsonrpc: "2.0",
       id: 2,
@@ -94,7 +103,7 @@ test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs co
   const mcpBlocked = await app.inject({
     method: "POST",
     url: "/mcp",
-    headers: { authorization: `Bearer ${DEMO_MCP_TOKEN}` },
+    headers: { authorization: `Bearer ${mcpToken}` },
     payload: {
       jsonrpc: "2.0",
       id: 3,
