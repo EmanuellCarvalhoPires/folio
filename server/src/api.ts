@@ -122,8 +122,7 @@ function addMonthsIso(isoDate: string, offset: number): string {
 
 async function requireUser(req: FastifyRequest, reply: FastifyReply, db: DbClient): Promise<{ id: string; name: string; email: string; theme: string } | null> {
   const authHeader = req.headers.authorization || "";
-  const queryToken = (req.query as Record<string, string | undefined>)?.token;
-  const raw = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : queryToken || "";
+  const raw = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
   const payload = verifySessionToken(raw);
   if (!payload) {
     reply.code(401).send({ error: "Sessão expirada ou ausente. Entre novamente." });
@@ -146,6 +145,11 @@ async function assertBookOwner(db: DbClient, userId: string, bookId: string): Pr
     [bookId, userId]
   );
   return row ? mapBook(row) : null;
+}
+
+async function assertAccountInBook(db: DbClient, bookId: string, accountId: string): Promise<boolean> {
+  const row = await db.get<{ id: string }>("SELECT id FROM accounts WHERE id = $1 AND book_id = $2", [accountId, bookId]);
+  return Boolean(row);
 }
 
 export async function applyBalanceDelta(db: DbClient, accountId: string, deltaCents: number): Promise<void> {
@@ -548,6 +552,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     if (!body.success) return reply.code(400).send({ error: "Verifique valor, descrição, data e conta." });
 
     const d = body.data;
+    if (!(await assertAccountInBook(db, bookId, d.accountId))) {
+      return reply.code(404).send({ error: "Conta não encontrada neste livro." });
+    }
     const now = new Date().toISOString();
     const created: Transaction[] = [];
 
@@ -620,6 +627,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
 
     const nextAmount = body.data.amountCents ?? existing.amountCents;
     const nextAcc = body.data.accountId ?? existing.accountId;
+    if (!(await assertAccountInBook(db, bookId, existing.accountId)) || !(await assertAccountInBook(db, bookId, nextAcc))) {
+      return reply.code(404).send({ error: "Conta não encontrada neste livro." });
+    }
     if (existing.kind !== "transfer") {
       // Reverte efeito antigo e aplica novo
       const oldSign = existing.kind === "income" ? -existing.amountCents : existing.amountCents;
@@ -723,6 +733,12 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     const targetBookId = d.destinationBookId || bookId;
     if (targetBookId !== bookId && !(await assertBookOwner(db, user.id, targetBookId))) {
       return reply.code(404).send({ error: "Livro de destino não encontrado." });
+    }
+    if (!(await assertAccountInBook(db, bookId, d.sourceAccountId))) {
+      return reply.code(404).send({ error: "Conta de origem não encontrada neste livro." });
+    }
+    if (!(await assertAccountInBook(db, targetBookId, d.destinationAccountId))) {
+      return reply.code(404).send({ error: "Conta de destino não encontrada neste livro." });
     }
     const now = new Date().toISOString();
 

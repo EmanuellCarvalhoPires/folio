@@ -10,7 +10,7 @@ npm run build
 npm run dev
 ```
 
-- **Frontend:** http://localhost:5173 (conta demo: `voce@folio.app` / `folio123`)
+- **Frontend:** http://localhost:5173 (conta demo `voce@folio.app` quando `DEMO_PASSWORD` está definida e `SEED_DEMO` não é `false`)
 - **API + MCP:** http://localhost:3001 (`/health`, `/api/*`, `/mcp`)
 
 ## Testes

@@ -2,18 +2,24 @@ import type { DbClient } from "./db.js";
 import { hashPassword } from "./auth.js";
 
 export const DEMO_EMAIL = "voce@folio.app";
-export const DEMO_PASSWORD = "folio123";
+
+export function demoPasswordFromEnv(): string {
+  return (process.env.DEMO_PASSWORD || "").trim();
+}
 
 export async function seedDemoIfEmpty(db: DbClient): Promise<void> {
   const existing = await db.get<{ c: number }>("SELECT COUNT(*) as c FROM users");
   if (existing && Number(existing.c) > 0) return;
+
+  const password = demoPasswordFromEnv();
+  if (!password) return;
 
   const now = "2026-12-03T12:00:00.000Z";
   const userId = "usr_demo";
 
   await db.run(
     "INSERT INTO users (id, name, email, password_hash, theme, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-    [userId, "Rafael", DEMO_EMAIL, hashPassword(DEMO_PASSWORD), "light", now]
+    [userId, "Rafael", DEMO_EMAIL, hashPassword(password), "light", now]
   );
 
   // Livros (Pessoal + Comercial)

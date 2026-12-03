@@ -21,7 +21,8 @@ Configure no painel do **Grok Builder**:
 | `DATABASE_URL` | **Sim (prod)** | `postgresql://user:pass@host:5432/folio` | Quando inicia com `postgres://` ou `postgresql://`, ativa PostgreSQL nativo e cria todas as tabelas automaticamente no boot. Vazio usa SQLite local. |
 | `JWT_SECRET` | **Sim (prod)** | `<string aleatória 32+ chars>` | Assinatura HMAC-SHA256 das sessões |
 | `CORS_ORIGIN` | Não | `*` | Origens permitidas (`*` facilita apps Windows/Android) |
-| `SEED_DEMO` | Não | `false` em prod (`true` p/ demo) | Se `true` e o banco estiver vazio, popula Nubank, Itaú, PicPay, Mercado Pago e conta `voce@folio.app` / `folio123` |
+| `DEMO_PASSWORD` | Com `SEED_DEMO=true` | senha só no painel | Senha inicial de `voce@folio.app`. Não grave no repositório. |
+| `SEED_DEMO` | Não | `false` em prod (`true` p/ demo) | Se `true`, o banco estiver vazio e `DEMO_PASSWORD` estiver definida, popula Nubank, Itaú, PicPay, Mercado Pago e a conta `voce@folio.app`. |
 
 ## 3. Comandos de Build e Start (se não usar Docker)
 

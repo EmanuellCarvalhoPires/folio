@@ -1,9 +1,12 @@
+import { randomBytes } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "./index.js";
-import { DEMO_EMAIL, DEMO_PASSWORD } from "./seed.js";
+import { DEMO_EMAIL } from "./seed.js";
 
 test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs conta corrente) e ADR-0005 (trava IA)", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  process.env.DEMO_PASSWORD = demoPassword;
   const { app } = await createApp({ databaseUrl: "sqlite::memory:", seedDemo: true });
 
   // 1. Healthcheck
@@ -15,7 +18,7 @@ test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs co
   const login = await app.inject({
     method: "POST",
     url: "/api/auth/login",
-    payload: { email: DEMO_EMAIL, password: DEMO_PASSWORD },
+    payload: { email: DEMO_EMAIL, password: demoPassword },
   });
   assert.equal(login.statusCode, 200);
   const jwt = login.json().token as string;
