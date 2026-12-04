@@ -9,7 +9,7 @@ export function AuthScreen() {
   const [view, setView] = useState<"login" | "register" | "recover">("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("voce@folio.app");
-  const [password, setPassword] = useState("folio123");
+  const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -186,7 +186,7 @@ export function AuthScreen() {
 
           {view === "login" && (
             <div className="p-3 rounded-xl bg-folio-elevated border border-folio-line text-[11px] text-folio-muted">
-              Conta de demonstração pré-preenchida (<code className="text-folio-text">voce@folio.app</code> / <code className="text-folio-text">folio123</code>) com Nubank, Itaú, PicPay, Mercado Pago e Carteira.
+              A conta de demonstração <code className="text-folio-text">voce@folio.app</code> entra com a senha definida em DEMO_PASSWORD e traz Nubank, Itaú, PicPay, Mercado Pago e Carteira.
             </div>
           )}
         </div>

@@ -122,8 +122,7 @@ function addMonthsIso(isoDate: string, offset: number): string {
 
 async function requireUser(req: FastifyRequest, reply: FastifyReply, db: DbClient): Promise<{ id: string; name: string; email: string; theme: string } | null> {
   const authHeader = req.headers.authorization || "";
-  const queryToken = (req.query as Record<string, string | undefined>)?.token;
-  const raw = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : queryToken || "";
+  const raw = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
   const payload = verifySessionToken(raw);
   if (!payload) {
     reply.code(401).send({ error: "Sessão expirada ou ausente. Entre novamente." });
@@ -146,6 +145,11 @@ async function assertBookOwner(db: DbClient, userId: string, bookId: string): Pr
     [bookId, userId]
   );
   return row ? mapBook(row) : null;
+}
+
+async function assertAccountInBook(db: DbClient, bookId: string, accountId: string): Promise<boolean> {
+  const row = await db.get<{ id: string }>("SELECT id FROM accounts WHERE id = $1 AND book_id = $2", [accountId, bookId]);
+  return Boolean(row);
 }
 
 export async function applyBalanceDelta(db: DbClient, accountId: string, deltaCents: number): Promise<void> {
@@ -548,6 +552,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     if (!body.success) return reply.code(400).send({ error: "Verifique valor, descrição, data e conta." });
 
     const d = body.data;
+    if (!(await assertAccountInBook(db, bookId, d.accountId))) {
+      return reply.code(404).send({ error: "Conta não encontrada neste livro." });
+    }
     const now = new Date().toISOString();
     const created: Transaction[] = [];
 
@@ -620,6 +627,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
 
     const nextAmount = body.data.amountCents ?? existing.amountCents;
     const nextAcc = body.data.accountId ?? existing.accountId;
+    if (!(await assertAccountInBook(db, bookId, existing.accountId)) || !(await assertAccountInBook(db, bookId, nextAcc))) {
+      return reply.code(404).send({ error: "Conta não encontrada neste livro." });
+    }
     if (existing.kind !== "transfer") {
       // Reverte efeito antigo e aplica novo
       const oldSign = existing.kind === "income" ? -existing.amountCents : existing.amountCents;
@@ -724,6 +734,12 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     if (targetBookId !== bookId && !(await assertBookOwner(db, user.id, targetBookId))) {
       return reply.code(404).send({ error: "Livro de destino não encontrado." });
     }
+    if (!(await assertAccountInBook(db, bookId, d.sourceAccountId))) {
+      return reply.code(404).send({ error: "Conta de origem não encontrada neste livro." });
+    }
+    if (!(await assertAccountInBook(db, targetBookId, d.destinationAccountId))) {
+      return reply.code(404).send({ error: "Conta de destino não encontrada neste livro." });
+    }
     const now = new Date().toISOString();
 
     try {
@@ -768,6 +784,11 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     if (!user) return;
     const { bookId, cardId, cycleKey } = req.params as { bookId: string; cardId: string; cycleKey: string };
     if (!(await assertBookOwner(db, user.id, bookId))) return reply.code(404).send({ error: "Livro não encontrado." });
+    const card = await db.get<{ id: string }>(
+      "SELECT id FROM accounts WHERE id = $1 AND book_id = $2 AND type = 'card'",
+      [cardId, bookId]
+    );
+    if (!card) return reply.code(404).send({ error: "Cartão não encontrado neste livro." });
     const body = z.object({ status: z.enum(["open", "paid", "overdue"]) }).safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Estado de fatura inválido." });
     const now = new Date().toISOString();
@@ -795,6 +816,11 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
       mode: z.enum(["comum", "turbo"]).default("comum"),
     }).safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Informe nome, conta corrente e meta da Reserva." });
+    const checking = await db.get<{ id: string }>(
+      "SELECT id FROM accounts WHERE id = $1 AND book_id = $2 AND type = 'checking'",
+      [body.data.checkingAccountId, bookId]
+    );
+    if (!checking) return reply.code(404).send({ error: "Conta corrente não encontrada neste livro." });
     const id = newId("res");
     const now = new Date().toISOString();
     await db.run(
@@ -844,6 +870,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     const resRow = await db.get<Record<string, unknown>>("SELECT * FROM reserves WHERE id = $1 AND book_id = $2", [reserveId, bookId]);
     if (!resRow) return reply.code(404).send({ error: "Reserva não encontrada." });
     const res = mapReserve(resRow);
+    if (!(await assertAccountInBook(db, bookId, res.checkingAccountId))) {
+      return reply.code(404).send({ error: "Conta corrente não encontrada neste livro." });
+    }
 
     const body = z.object({
       action: z.enum(["aporte", "resgate"]),
@@ -881,6 +910,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     const resRow = await db.get<Record<string, unknown>>("SELECT * FROM reserves WHERE id = $1 AND book_id = $2", [reserveId, bookId]);
     if (!resRow) return reply.code(404).send({ error: "Reserva não encontrada." });
     const res = mapReserve(resRow);
+    if (res.balanceCents > 0 && !(await assertAccountInBook(db, bookId, res.checkingAccountId))) {
+      return reply.code(404).send({ error: "Conta corrente não encontrada neste livro." });
+    }
     // Regra Folio: apagar Reserva devolve o saldo à Conta corrente vinculada
     if (res.balanceCents > 0) {
       await applyBalanceDelta(db, res.checkingAccountId, res.balanceCents);

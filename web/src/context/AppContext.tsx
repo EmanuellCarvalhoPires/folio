@@ -143,24 +143,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // SSE para animação da IA no Windows (200ms ease-out na linha alterada)
   useEffect(() => {
     if (!user) return;
-    let es: EventSource | null = null;
-    try {
-      es = new EventSource(api.sseUrl());
-      es.addEventListener("ai", (ev) => {
-        const data = JSON.parse((ev as MessageEvent).data);
-        if (data.bookId === activeBookId) {
-          refresh();
-          if (data.transactionId) {
-            setHighlightedAiTxId(data.transactionId);
-            setTimeout(() => setHighlightedAiTxId(null), 2600);
+    const controller = new AbortController();
+    const token = getStoredToken();
+    void (async () => {
+      try {
+        const res = await fetch(api.eventsUrl(), {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const chunks = buffer.split("\n\n");
+          buffer = chunks.pop() || "";
+          for (const chunk of chunks) {
+            if (!chunk.includes("event: ai")) continue;
+            const dataLine = chunk.split("\n").find((line) => line.startsWith("data: "));
+            if (!dataLine) continue;
+            const data = JSON.parse(dataLine.slice(6));
+            if (data.bookId === activeBookId) {
+              refresh();
+              if (data.transactionId) {
+                setHighlightedAiTxId(data.transactionId);
+                setTimeout(() => setHighlightedAiTxId(null), 2600);
+              }
+            }
+            showToast({ text: `Grok Bot: ${data.summary}`, tone: "info" });
           }
         }
-        showToast({ text: `Grok Bot: ${data.summary}`, tone: "info" });
-      });
-    } catch {
-      /* SSE opcional */
-    }
-    return () => es?.close();
+      } catch {
+        /* SSE opcional */
+      }
+    })();
+    return () => controller.abort();
   }, [user, activeBookId, refresh, showToast]);
 
   const setTheme = useCallback(async (t: "light" | "dark" | "system") => {

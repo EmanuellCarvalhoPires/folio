@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { Pool } from "pg";
 
 export interface DbClient {
@@ -155,11 +154,10 @@ export async function createDb(databaseUrl?: string): Promise<DbClient> {
   const url = (databaseUrl ?? process.env.DATABASE_URL ?? "").trim();
 
   if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
+    const localPg = url.includes("localhost") || url.includes("127.0.0.1") || url.includes("@postgres:") || /[?&]sslmode=disable(?:&|$)/i.test(url);
     const pool = new Pool({
       connectionString: url,
-      ssl: url.includes("localhost") || url.includes("127.0.0.1") || url.includes("@postgres:")
-        ? false
-        : { rejectUnauthorized: false },
+      ...(localPg ? { ssl: false } : {}),
     });
 
     for (const stmt of SCHEMA_STATEMENTS) {
@@ -193,6 +191,7 @@ export async function createDb(databaseUrl?: string): Promise<DbClient> {
     fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
   }
 
+  const { DatabaseSync } = await import("node:sqlite");
   const sqlite = new DatabaseSync(sqlitePath);
   sqlite.exec("PRAGMA journal_mode = WAL;");
   sqlite.exec("PRAGMA foreign_keys = OFF;");

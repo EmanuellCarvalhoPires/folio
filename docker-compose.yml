@@ -3,13 +3,13 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: folio
-      POSTGRES_PASSWORD: folio_change_me
-      POSTGRES_DB: folio
+      POSTGRES_USER: ${POSTGRES_USER:-folio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-folio}
     volumes:
       - folio_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U folio"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-folio}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -25,8 +25,8 @@ services:
     environment:
       PORT: 3001
       HOST: 0.0.0.0
-      DATABASE_URL: postgresql://folio:folio_change_me@postgres:5432/folio
-      JWT_SECRET: ${JWT_SECRET:-troque-este-segredo-em-producao-32-chars}
+      DATABASE_URL: ${DATABASE_URL}
+      JWT_SECRET: ${JWT_SECRET}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       SEED_DEMO: ${SEED_DEMO:-true}
 

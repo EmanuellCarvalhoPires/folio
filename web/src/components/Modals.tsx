@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { AlertTriangle, Download, Lock, Pencil, Repeat, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
 import { formatBRL, type Account, type Bank, type Book, type Category, type Transaction } from "@folio/shared";
-import { api } from "../api/client";
+import { api, downloadCsv } from "../api/client";
 import { useApp } from "../context/AppContext";
 import { BANK_STYLES } from "./BankCard";
 import { StatusBadge } from "./StatusBadge";
@@ -499,10 +499,13 @@ export function ExportModal({ onClose }: { onClose: () => void }) {
   const [scope, setScope] = useState<"month" | "all">("month");
 
   const handleCsv = () => {
-    const url = scope === "month" ? api.exportCsvUrl(activeBookId, year, month) : api.exportCsvUrl(activeBookId);
-    window.open(url, "_blank");
-    showToast({ text: "Exportação CSV iniciada" });
-    onClose();
+    const run = scope === "month" ? downloadCsv(activeBookId, year, month) : downloadCsv(activeBookId);
+    void run.then(() => {
+      showToast({ text: "Exportação CSV iniciada" });
+      onClose();
+    }).catch(() => {
+      showToast({ text: "Não foi possível exportar o CSV", tone: "error" });
+    });
   };
 
   const handlePdf = () => {

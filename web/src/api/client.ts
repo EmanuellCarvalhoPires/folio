@@ -139,10 +139,26 @@ export const api = {
   createMcpToken: (label: string) => request<{ token: McpTokenInfo; rawToken: string }>("/api/mcp/tokens", { method: "POST", body: JSON.stringify({ label }) }),
   deleteMcpToken: (tokenId: string) => request<{ ok: boolean }>(`/api/mcp/tokens/${tokenId}`, { method: "DELETE" }),
 
-  exportCsvUrl: (bookId: string, year?: number, month?: number) => {
-    const token = getStoredToken() || "";
-    const qs = new URLSearchParams({ token, ...(year ? { year: String(year) } : {}), ...(month ? { month: String(month) } : {}) });
-    return `${API_BASE}/api/books/${bookId}/export/csv?${qs.toString()}`;
+  exportCsvPath: (bookId: string, year?: number, month?: number) => {
+    const qs = new URLSearchParams({ ...(year ? { year: String(year) } : {}), ...(month ? { month: String(month) } : {}) });
+    const query = qs.toString();
+    return `/api/books/${bookId}/export/csv${query ? `?${query}` : ""}`;
   },
-  sseUrl: () => `${API_BASE}/api/events?token=${encodeURIComponent(getStoredToken() || "")}`,
+  eventsUrl: () => `${API_BASE}/api/events`,
 };
+
+export async function downloadCsv(bookId: string, year?: number, month?: number): Promise<void> {
+  const path = api.exportCsvPath(bookId, year, month);
+  const token = getStoredToken();
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) throw new Error("Não foi possível exportar o CSV.");
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "folio.csv";
+  link.click();
+  URL.revokeObjectURL(url);
+}
