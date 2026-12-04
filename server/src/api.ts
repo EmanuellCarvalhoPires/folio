@@ -152,6 +152,16 @@ async function assertAccountInBook(db: DbClient, bookId: string, accountId: stri
   return Boolean(row);
 }
 
+async function assertBankInBook(db: DbClient, bookId: string, bankId: string): Promise<boolean> {
+  const row = await db.get<{ id: string }>("SELECT id FROM banks WHERE id = $1 AND book_id = $2", [bankId, bookId]);
+  return Boolean(row);
+}
+
+async function assertCategoryInBook(db: DbClient, bookId: string, categoryId: string): Promise<boolean> {
+  const row = await db.get<{ id: string }>("SELECT id FROM categories WHERE id = $1 AND book_id = $2", [categoryId, bookId]);
+  return Boolean(row);
+}
+
 export async function applyBalanceDelta(db: DbClient, accountId: string, deltaCents: number): Promise<void> {
   const acc = await db.get<Record<string, unknown>>("SELECT * FROM accounts WHERE id = $1", [accountId]);
   if (!acc || acc.type === "card") return;
@@ -470,6 +480,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     if (body.data.type === "wallet" && body.data.balanceCents < 0) {
       return reply.code(400).send({ error: "Carteira não pode iniciar com saldo negativo." });
     }
+    if (body.data.type !== "wallet" && body.data.bankId && !(await assertBankInBook(db, bookId, body.data.bankId))) {
+      return reply.code(404).send({ error: "Banco não encontrado neste livro." });
+    }
     const id = newId("acc");
     const now = new Date().toISOString();
     await db.run(
@@ -555,6 +568,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     if (!(await assertAccountInBook(db, bookId, d.accountId))) {
       return reply.code(404).send({ error: "Conta não encontrada neste livro." });
     }
+    if (d.categoryId && !(await assertCategoryInBook(db, bookId, d.categoryId))) {
+      return reply.code(404).send({ error: "Categoria não encontrada neste livro." });
+    }
     const now = new Date().toISOString();
     const created: Transaction[] = [];
 
@@ -629,6 +645,9 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     const nextAcc = body.data.accountId ?? existing.accountId;
     if (!(await assertAccountInBook(db, bookId, existing.accountId)) || !(await assertAccountInBook(db, bookId, nextAcc))) {
       return reply.code(404).send({ error: "Conta não encontrada neste livro." });
+    }
+    if (body.data.categoryId && !(await assertCategoryInBook(db, bookId, body.data.categoryId))) {
+      return reply.code(404).send({ error: "Categoria não encontrada neste livro." });
     }
     if (existing.kind !== "transfer") {
       // Reverte efeito antigo e aplica novo
@@ -1008,7 +1027,11 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
     if (Number(row.undone) === 1) return reply.code(400).send({ error: "Chamada já desfeita." });
 
     if (row.entity_type === "transaction") {
-      const tx = await db.get<Record<string, unknown>>("SELECT * FROM transactions WHERE id = $1", [row.entity_id]);
+      const logBookId = String(row.book_id);
+      const tx = await db.get<Record<string, unknown>>(
+        "SELECT * FROM transactions WHERE id = $1 AND book_id = $2",
+        [row.entity_id, logBookId]
+      );
       if (tx && (Number(tx.user_corrected) === 1 || Number(tx.refunded) === 1)) {
         return reply.code(409).send({
           error: "Este lançamento teve correção humana. Confirme o desfazer no chat do Grok.",
@@ -1017,9 +1040,11 @@ export async function registerApiRoutes(app: FastifyInstance, db: DbClient): Pro
       }
       if (tx) {
         const t = mapTransaction(tx);
-        if (t.kind === "income") await applyBalanceDelta(db, t.accountId, -t.amountCents);
-        if (t.kind === "expense") await applyBalanceDelta(db, t.accountId, t.amountCents);
-        await db.run("DELETE FROM transactions WHERE id = $1", [t.id]);
+        if (await assertAccountInBook(db, logBookId, t.accountId)) {
+          if (t.kind === "income") await applyBalanceDelta(db, t.accountId, -t.amountCents);
+          if (t.kind === "expense") await applyBalanceDelta(db, t.accountId, t.amountCents);
+        }
+        await db.run("DELETE FROM transactions WHERE id = $1 AND book_id = $2", [t.id, logBookId]);
       }
     }
     await db.run("UPDATE ai_logs SET undone = 1 WHERE id = $1", [logId]);

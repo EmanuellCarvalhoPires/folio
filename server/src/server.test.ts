@@ -122,3 +122,108 @@ test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs co
 
   await app.close();
 });
+
+test("Folio API: isolamento cross-tenant em faturas, reservas, bancos e categorias", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  process.env.DEMO_PASSWORD = demoPassword;
+  const { app } = await createApp({ databaseUrl: "sqlite::memory:", seedDemo: true });
+
+  // Usuário A (demo) tem book_pessoal com cartões, contas correntes, bancos e categorias
+  const loginA = await app.inject({
+    method: "POST",
+    url: "/api/auth/login",
+    payload: { email: DEMO_EMAIL, password: demoPassword },
+  });
+  assert.equal(loginA.statusCode, 200);
+  const jwtA = loginA.json().token as string;
+
+  const ovA = await app.inject({
+    method: "GET",
+    url: "/api/books/book_pessoal/overview?year=2026&month=12",
+    headers: { authorization: `Bearer ${jwtA}` },
+  });
+  const dataA = ovA.json();
+  const cardA = dataA.accounts.find((a: { type: string }) => a.type === "card");
+  const checkingA = dataA.accounts.find((a: { type: string }) => a.type === "checking");
+  const bankA = dataA.banks[0];
+  const catA = dataA.categories[0];
+  assert.ok(cardA && checkingA && bankA && catA);
+
+  // Usuário B cria conta e livro próprios
+  const regB = await app.inject({
+    method: "POST",
+    url: "/api/auth/register",
+    payload: { name: "Outro Usuário", email: "outro@folio.test", password: randomBytes(12).toString("base64url") },
+  });
+  assert.equal(regB.statusCode, 201);
+  const jwtB = regB.json().token as string;
+
+  const bookBRes = await app.inject({
+    method: "POST",
+    url: "/api/books",
+    headers: { authorization: `Bearer ${jwtB}` },
+    payload: { name: "Livro B", type: "individual" },
+  });
+  assert.equal(bookBRes.statusCode, 201);
+  const bookBId = bookBRes.json().book.id as string;
+
+  const ovB = await app.inject({
+    method: "GET",
+    url: `/api/books/${bookBId}/overview?year=2026&month=12`,
+    headers: { authorization: `Bearer ${jwtB}` },
+  });
+  const walletB = ovB.json().accounts[0];
+
+  // 1. Usuário B não pode alterar estado da fatura do cartão do Usuário A
+  const badInvoice = await app.inject({
+    method: "PATCH",
+    url: `/api/books/${bookBId}/invoices/${cardA.id}/2026-12`,
+    headers: { authorization: `Bearer ${jwtB}` },
+    payload: { status: "paid" },
+  });
+  assert.equal(badInvoice.statusCode, 404);
+
+  // 2. Usuário B não pode criar Reserva ligada à conta corrente do Usuário A
+  const badReserve = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookBId}/reserves`,
+    headers: { authorization: `Bearer ${jwtB}` },
+    payload: {
+      name: "Reserva Indevida",
+      checkingAccountId: checkingA.id,
+      goalCents: 100000,
+    },
+  });
+  assert.equal(badReserve.statusCode, 404);
+
+  // 3. Usuário B não pode vincular conta nova ao banco do Usuário A
+  const badAccount = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookBId}/accounts`,
+    headers: { authorization: `Bearer ${jwtB}` },
+    payload: {
+      name: "Conta com Banco Alheio",
+      type: "checking",
+      bankId: bankA.id,
+    },
+  });
+  assert.equal(badAccount.statusCode, 404);
+
+  // 4. Usuário B não pode usar categoria do Usuário A num lançamento
+  const badTx = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookBId}/transactions`,
+    headers: { authorization: `Bearer ${jwtB}` },
+    payload: {
+      accountId: walletB.id,
+      kind: "income",
+      description: "Teste categoria alheia",
+      amountCents: 1000,
+      date: "2026-12-03",
+      categoryId: catA.id,
+    },
+  });
+  assert.equal(badTx.statusCode, 404);
+
+  await app.close();
+});
