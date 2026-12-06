@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
   Copy,
+  Eye,
+  EyeOff,
   KeyRound,
   Lock,
   LogOut,
@@ -14,6 +16,7 @@ import {
   Sun,
   Tag,
   Trash2,
+  X,
 } from "lucide-react";
 import { formatBRL, type AiLogEntry, type McpTokenInfo } from "@folio/shared";
 import { api } from "../api/client";
@@ -65,7 +68,7 @@ export function LivrosScreen() {
               <div
                 key={b.id}
                 onClick={() => { setActiveBookId(b.id); setRoute("mes"); }}
-                className={`bg-folio-surface rounded-2xl p-5 border cursor-pointer transition hover:-translate-y-0.5 ${
+                className={`bg-folio-surface rounded-2xl p-5 border cursor-pointer transition-transform duration-150 hover:-translate-y-0.5 motion-reduce:transition-none motion-reduce:hover:translate-y-0 ${
                   active ? "border-folio-accent border-[1.5px]" : "border-folio-line hover:border-folio-line-strong"
                 }`}
               >
@@ -124,14 +127,22 @@ export function LivrosScreen() {
         </div>
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            {["#0D6E6B", "#5B4CE6", "#6A11B3", "#A84400", "#0069A8", "#0D7D47"].map((c) => (
+            {[
+              { hex: "#0D6E6B", label: "Verde Folio" },
+              { hex: "#5B4CE6", label: "Índigo" },
+              { hex: "#6A11B3", label: "Roxo" },
+              { hex: "#A84400", label: "Laranja" },
+              { hex: "#0069A8", label: "Azul" },
+              { hex: "#0D7D47", label: "Esmeralda" },
+            ].map((c) => (
               <button
-                key={c}
+                key={c.hex}
                 type="button"
-                onClick={() => setColor(c)}
-                className={`w-7 h-7 rounded-full cursor-pointer transition ${color === c ? "ring-2 ring-offset-2 ring-folio-accent" : ""}`}
-                style={{ backgroundColor: c }}
-                aria-label={`Cor ${c}`}
+                onClick={() => setColor(c.hex)}
+                aria-pressed={color === c.hex}
+                className={`w-7 h-7 rounded-full cursor-pointer transition-transform duration-150 motion-reduce:transition-none ${color === c.hex ? "ring-2 ring-offset-2 ring-folio-accent" : ""}`}
+                style={{ backgroundColor: c.hex }}
+                aria-label={`Cor ${c.label}`}
               />
             ))}
           </div>
@@ -160,24 +171,46 @@ export function LivrosScreen() {
 }
 
 // === CATEGORIAS E ETIQUETAS ===
+const CATEGORY_SWATCHES = [
+  { hex: "#0D6E6B", label: "Verde Folio" },
+  { hex: "#5B4CE6", label: "Índigo" },
+  { hex: "#6A11B3", label: "Roxo" },
+  { hex: "#A84400", label: "Laranja" },
+  { hex: "#0069A8", label: "Azul" },
+  { hex: "#0D7D47", label: "Esmeralda" },
+  { hex: "#B91C1C", label: "Vermelho" },
+  { hex: "#9A5B00", label: "Âmbar" },
+] as const;
+
 export function CategoriasScreen() {
   const { overview, activeBookId, refresh, showToast } = useApp();
   const [catName, setCatName] = useState("");
   const [catColor, setCatColor] = useState("#0D6E6B");
   const [tagName, setTagName] = useState("");
+  const catInputRef = useRef<HTMLInputElement>(null);
 
   if (!overview) return null;
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-folio-text">Categorias e Etiquetas</h1>
-        <p className="text-xs text-folio-muted mt-0.5">Agrupe lançamentos do livro {overview.book.name} com categorias estruturadas e etiquetas livres.</p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-folio-text">Categorias e Etiquetas</h1>
+          <p className="text-xs text-folio-muted mt-0.5">Agrupe lançamentos do livro {overview.book.name} com categorias estruturadas e etiquetas livres.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => catInputRef.current?.focus()}
+          className="folio-btn min-h-9 px-5 py-2.5 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-sm"
+        >
+          <Plus className="w-4 h-4" />
+          Nova categoria
+        </button>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4">
-          <h2 className="text-sm font-bold text-folio-text">Categorias ({overview.categories.length})</h2>
+          <h2 className="text-sm font-bold text-folio-text tabular-nums">Categorias ({overview.categories.length})</h2>
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -187,21 +220,37 @@ export function CategoriasScreen() {
               await refresh();
               showToast({ text: "Categoria adicionada" });
             }}
-            className="flex gap-2"
+            className="space-y-3"
           >
-            <input value={catName} onChange={(e) => setCatName(e.target.value)} placeholder="Nova categoria..." className="flex-1 h-10 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text" />
-            <input type="color" value={catColor} onChange={(e) => setCatColor(e.target.value)} className="w-10 h-10 rounded-lg border border-folio-line cursor-pointer" aria-label="Cor da categoria" />
-            <button type="submit" className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs">
-              <Plus className="w-3.5 h-3.5" />
-              Adicionar
-            </button>
+            <div className="flex gap-2">
+              <input ref={catInputRef} value={catName} onChange={(e) => setCatName(e.target.value)} placeholder="Nova categoria..." className="flex-1 h-10 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text" />
+              <button type="submit" className="folio-btn min-h-10 px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
+                <Plus className="w-3.5 h-3.5" />
+                Adicionar
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Cor da categoria">
+              {CATEGORY_SWATCHES.map((swatch) => (
+                <button
+                  key={swatch.hex}
+                  type="button"
+                  onClick={() => setCatColor(swatch.hex)}
+                  aria-label={`Cor ${swatch.label}`}
+                  aria-pressed={catColor === swatch.hex}
+                  className={`w-7 h-7 rounded-full cursor-pointer transition-transform duration-150 motion-reduce:transition-none ${
+                    catColor === swatch.hex ? "ring-2 ring-offset-2 ring-folio-accent" : ""
+                  }`}
+                  style={{ backgroundColor: swatch.hex }}
+                />
+              ))}
+            </div>
           </form>
 
           <div className="divide-y divide-folio-line">
             {overview.categories.map((c) => (
               <div key={c.id} className="py-3 flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  <span className="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: c.color }} />
+                  <span className="w-3.5 h-3.5 rounded-full shrink-0" style={{ backgroundColor: c.color }} />
                   <span className="text-sm font-semibold text-folio-text">{c.name}</span>
                 </div>
                 <button
@@ -211,7 +260,7 @@ export function CategoriasScreen() {
                     await refresh();
                     showToast({ text: `Categoria "${c.name}" removida` });
                   }}
-                  className="p-1.5 rounded-lg text-folio-muted hover:text-folio-despesa cursor-pointer"
+                  className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-folio-muted hover:text-folio-despesa cursor-pointer"
                   aria-label={`Remover ${c.name}`}
                 >
                   <Trash2 className="w-4 h-4" />
@@ -222,7 +271,7 @@ export function CategoriasScreen() {
         </div>
 
         <div className="lg:col-span-5 bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4">
-          <h2 className="text-sm font-bold text-folio-text">Etiquetas livres ({overview.tags.length})</h2>
+          <h2 className="text-sm font-bold text-folio-text tabular-nums">Etiquetas livres ({overview.tags.length})</h2>
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -235,7 +284,7 @@ export function CategoriasScreen() {
             className="flex gap-2"
           >
             <input value={tagName} onChange={(e) => setTagName(e.target.value)} placeholder="#viagem, #reembolso..." className="flex-1 h-10 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text" />
-            <button type="submit" className="folio-btn px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
+            <button type="submit" className="folio-btn min-h-10 px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
               <Plus className="w-3.5 h-3.5" />
               Criar
             </button>
@@ -243,19 +292,19 @@ export function CategoriasScreen() {
 
           <div className="flex flex-wrap gap-2">
             {overview.tags.map((t) => (
-              <span key={t.id} className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-folio-elevated border border-folio-line text-xs font-semibold text-folio-text-sec">
+              <span key={t.id} className="inline-flex items-center gap-1.5 pl-3 pr-1 py-1 rounded-full bg-folio-elevated border border-folio-line text-xs font-semibold text-folio-text-sec">
                 <Tag className="w-3 h-3 text-folio-muted" />
-                #{t.name}
+                <span>#{t.name}</span>
                 <button
                   type="button"
                   onClick={async () => {
                     await api.deleteTag(activeBookId, t.id);
                     await refresh();
                   }}
-                  className="text-folio-muted hover:text-folio-despesa cursor-pointer"
+                  className="min-w-7 min-h-7 inline-flex items-center justify-center rounded-full text-folio-muted hover:text-folio-despesa cursor-pointer"
                   aria-label={`Remover etiqueta ${t.name}`}
                 >
-                  ×
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </span>
             ))}
@@ -312,13 +361,18 @@ export function LogIaScreen() {
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-subtle text-folio-text-sec">
                     Livro {l.bookName}
                   </span>
-                  <span className="text-xs text-folio-muted">{new Date(l.createdAt).toLocaleString("pt-BR")}</span>
+                  <span className="text-xs tabular-nums text-folio-muted">{new Date(l.createdAt).toLocaleString("pt-BR")}</span>
+                  {l.requiresChatReason && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-folio-aviso-soft text-folio-aviso">
+                      Corrigido por você
+                    </span>
+                  )}
                   {l.undone && <span className="text-xs font-bold text-folio-muted">· Desfeita</span>}
                 </div>
                 <div className={`text-sm font-semibold text-folio-text ${l.undone ? "line-through opacity-60" : ""}`}>{l.summary}</div>
                 {l.requiresChatReason && (
-                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-folio-aviso mt-1">
-                    <Lock className="w-3.5 h-3.5" />
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-folio-aviso-soft text-xs font-semibold text-folio-aviso mt-1">
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
                     <span>{l.requiresChatReason}</span>
                   </div>
                 )}
@@ -338,7 +392,7 @@ export function LogIaScreen() {
                       showToast({ text: (err as Error).message, tone: "error" });
                     }
                   }}
-                  className="folio-btn px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs"
+                  className="folio-btn min-h-8 px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   {l.canUndoDirect ? "Desfazer chamada" : "Confirmar no chat do Grok"}
@@ -357,6 +411,7 @@ export function ConfigScreen() {
   const { user, theme, setTheme, logout, showToast } = useApp();
   const [tokens, setTokens] = useState<McpTokenInfo[]>([]);
   const [newRawToken, setNewRawToken] = useState<string | null>(null);
+  const [revealNewToken, setRevealNewToken] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [newLabel, setNewLabel] = useState("Grok Bot · Nuvem");
   const [newPassword, setNewPassword] = useState("");
@@ -401,7 +456,7 @@ export function ConfigScreen() {
                 key={id}
                 type="button"
                 onClick={() => setTheme(id)}
-                className={`p-4 rounded-xl border text-left flex items-center justify-between cursor-pointer transition ${
+                className={`p-4 rounded-xl border text-left flex items-center justify-between cursor-pointer transition-colors duration-150 motion-reduce:transition-none ${
                   active ? "bg-folio-accent-soft border-folio-accent border-[1.5px] text-folio-accent-text" : "bg-folio-elevated border-folio-line text-folio-text-sec hover:border-folio-line-strong"
                 }`}
               >
@@ -433,14 +488,22 @@ export function ConfigScreen() {
         {newRawToken && (
           <div className="p-4 rounded-xl bg-folio-accent-soft border border-folio-accent/40 space-y-2">
             <div className="text-xs font-bold text-folio-accent-text">Token gerado — copie agora (não será exibido por completo novamente):</div>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 px-3 py-2 rounded-lg bg-folio-surface border border-folio-line text-xs font-mono text-folio-text overflow-x-auto">
-                {newRawToken}
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="flex-1 min-w-[200px] px-3 py-2 rounded-lg bg-folio-surface border border-folio-line text-xs font-mono text-folio-text overflow-x-auto">
+                {revealNewToken ? newRawToken : `${newRawToken.slice(0, 8)}••••••••••••••••${newRawToken.slice(-4)}`}
               </code>
               <button
                 type="button"
+                onClick={() => setRevealNewToken((v) => !v)}
+                className="folio-btn min-h-8 px-3 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs"
+              >
+                {revealNewToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{revealNewToken ? "Ocultar token" : "Revelar token"}</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => handleCopy(newRawToken, "new")}
-                className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs relative"
+                className="folio-btn min-h-8 px-4 py-2 bg-folio-accent text-folio-on-accent text-xs relative"
               >
                 {copiedId === "new" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{copiedId === "new" ? "Copiado!" : "Copiar token"}</span>
@@ -456,10 +519,11 @@ export function ConfigScreen() {
             onClick={async () => {
               const res = await api.createMcpToken(newLabel.trim() || "Grok Bot");
               setNewRawToken(res.rawToken);
+              setRevealNewToken(false);
               await loadTokens();
               showToast({ text: "Novo token MCP criado" });
             }}
-            className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs"
+            className="folio-btn min-h-10 px-4 py-2 bg-folio-accent text-folio-on-accent text-xs"
           >
             Gerar novo token
           </button>
@@ -476,7 +540,7 @@ export function ConfigScreen() {
                 <button
                   type="button"
                   onClick={() => handleCopy(`${window.location.origin}/mcp`, t.id)}
-                  className="folio-btn px-3 py-1.5 bg-folio-elevated border border-folio-line text-folio-text-sec text-xs"
+                  className="folio-btn min-h-8 px-3 py-1.5 bg-folio-elevated border border-folio-line-strong text-folio-text-sec text-xs"
                 >
                   {copiedId === t.id ? <Check className="w-3.5 h-3.5 text-folio-receita" /> : <Copy className="w-3.5 h-3.5" />}
                   {copiedId === t.id ? "URL copiada!" : "Copiar URL MCP"}
@@ -488,7 +552,7 @@ export function ConfigScreen() {
                     await loadTokens();
                     showToast({ text: "Token revogado" });
                   }}
-                  className="p-2 rounded-lg text-folio-muted hover:text-folio-despesa cursor-pointer"
+                  className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-folio-muted hover:text-folio-despesa cursor-pointer"
                   aria-label="Revogar token"
                 >
                   <Trash2 className="w-4 h-4" />

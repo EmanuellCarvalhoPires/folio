@@ -11,6 +11,7 @@ export function AuthScreen() {
   const [email, setEmail] = useState("voce@folio.app");
   const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
+  const [keepConnected, setKeepConnected] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [recoverMsg, setRecoverMsg] = useState("");
@@ -35,7 +36,7 @@ export function AuthScreen() {
   };
 
   return (
-    <div className="min-h-screen bg-folio-bg flex flex-col lg:flex-row">
+    <div className="min-h-dvh bg-folio-bg flex flex-col lg:flex-row">
       {/* Lado Esquerdo Editorial (Desktop): Prévia dos Cartões dos 4 Bancos */}
       <div className="hidden lg:flex lg:w-[54%] bg-folio-surface border-r border-folio-line p-12 flex-col justify-between overflow-hidden">
         <div className="flex items-center gap-3">
@@ -83,7 +84,7 @@ export function AuthScreen() {
 
           {view === "recover" ? (
             <div className="space-y-1">
-              <button type="button" onClick={() => setView("login")} className="inline-flex items-center gap-1.5 text-xs font-semibold text-folio-muted hover:text-folio-text mb-2 cursor-pointer">
+              <button type="button" onClick={() => setView("login")} className="min-h-8 inline-flex items-center gap-1.5 text-xs font-semibold text-folio-muted hover:text-folio-text mb-2 cursor-pointer">
                 <ArrowLeft className="w-3.5 h-3.5" />
                 Voltar para entrar
               </button>
@@ -102,39 +103,45 @@ export function AuthScreen() {
           <form onSubmit={handleSubmit} className="space-y-4">
             {view === "register" && (
               <div>
-                <label className="block text-xs font-semibold text-folio-text-sec mb-1.5">Seu nome</label>
+                <label htmlFor="auth-name" className="block text-xs font-semibold text-folio-text-sec mb-1.5">Seu nome</label>
                 <input
+                  id="auth-name"
                   type="text"
+                  autoComplete="name"
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Ex.: Rafael"
-                  className="w-full h-11 px-3.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text focus:border-folio-accent focus:outline-none"
+                  className="w-full h-11 px-3.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text focus:border-folio-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--folio-focus-ring)]"
                 />
               </div>
             )}
 
             <div>
-              <label className="block text-xs font-semibold text-folio-text-sec mb-1.5">E-mail</label>
+              <label htmlFor="auth-email" className="block text-xs font-semibold text-folio-text-sec mb-1.5">E-mail</label>
               <input
+                id="auth-email"
                 type="email"
+                autoComplete="username"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="w-full h-11 px-3.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text focus:border-folio-accent focus:outline-none"
+                className="w-full h-11 px-3.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text focus:border-folio-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--folio-focus-ring)]"
               />
             </div>
 
             {view !== "recover" && (
               <div>
-                <label className="block text-xs font-semibold text-folio-text-sec mb-1.5">Senha</label>
+                <label htmlFor="auth-password" className="block text-xs font-semibold text-folio-text-sec mb-1.5">Senha</label>
                 <div className="relative">
                   <input
+                    id="auth-password"
                     type={showPass ? "text" : "password"}
+                    autoComplete={view === "register" ? "new-password" : "current-password"}
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text focus:border-folio-accent focus:outline-none"
+                    className="w-full h-11 pl-3.5 pr-11 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text focus:border-folio-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--folio-focus-ring)]"
                   />
                   <button
                     type="button"
@@ -146,6 +153,18 @@ export function AuthScreen() {
                   </button>
                 </div>
               </div>
+            )}
+
+            {view === "login" && (
+              <label className="inline-flex items-center gap-2.5 min-h-8 cursor-pointer select-none text-xs font-medium text-folio-text-sec">
+                <input
+                  type="checkbox"
+                  checked={keepConnected}
+                  onChange={(e) => setKeepConnected(e.target.checked)}
+                  className="w-4 h-4 rounded border border-folio-line-strong accent-[var(--folio-accent)] cursor-pointer"
+                />
+                <span>Manter conectado</span>
+              </label>
             )}
 
             {error && <div className="p-3 rounded-lg bg-folio-despesa-soft text-folio-despesa text-xs font-semibold">{error}</div>}
@@ -169,15 +188,15 @@ export function AuthScreen() {
             <div className="flex items-center justify-between text-xs pt-2 border-t border-folio-line">
               {view === "login" ? (
                 <>
-                  <button type="button" onClick={() => setView("recover")} className="text-folio-accent-text font-semibold hover:underline cursor-pointer">
+                  <button type="button" onClick={() => setView("recover")} className="min-h-8 inline-flex items-center text-folio-accent-text font-semibold hover:underline cursor-pointer">
                     Esqueci a senha
                   </button>
-                  <button type="button" onClick={() => setView("register")} className="text-folio-text-sec font-semibold hover:underline cursor-pointer">
+                  <button type="button" onClick={() => setView("register")} className="min-h-8 inline-flex items-center text-folio-text-sec font-semibold hover:underline cursor-pointer">
                     Criar conta nova
                   </button>
                 </>
               ) : (
-                <button type="button" onClick={() => setView("login")} className="text-folio-accent-text font-semibold hover:underline cursor-pointer">
+                <button type="button" onClick={() => setView("login")} className="min-h-8 inline-flex items-center text-folio-accent-text font-semibold hover:underline cursor-pointer">
                   Já tenho conta · Entrar
                 </button>
               )}

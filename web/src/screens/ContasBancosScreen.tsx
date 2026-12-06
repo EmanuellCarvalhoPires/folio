@@ -84,8 +84,13 @@ export function ContasBancosScreen() {
               <span className="text-xs text-folio-muted">Clique para focar · Duplo clique para virar o cartão</span>
             </div>
             {activeCard && activeCardBank && (
-              <span className="text-xs font-semibold" style={{ color: (BANK_STYLES[activeCardBank.slug] || BANK_STYLES.custom).textVar }}>
-                ● {activeCard.name} selecionado
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold" style={{ color: (BANK_STYLES[activeCardBank.slug] || BANK_STYLES.custom).textVar }}>
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: (BANK_STYLES[activeCardBank.slug] || BANK_STYLES.custom).badgeBg }}
+                  aria-hidden="true"
+                />
+                {activeCard.name} selecionado
               </span>
             )}
           </div>
@@ -141,7 +146,7 @@ export function ContasBancosScreen() {
                 <button
                   type="button"
                   onClick={() => setRoute("faturas")}
-                  className="folio-btn px-3 py-1.5 bg-folio-accent-soft text-folio-accent-text text-xs"
+                  className="folio-btn min-h-[28px] px-3 py-1.5 bg-folio-accent-soft text-folio-accent-text text-xs"
                 >
                   <CreditCard className="w-3.5 h-3.5" />
                   Ver fatura
@@ -149,7 +154,7 @@ export function ContasBancosScreen() {
                 <button
                   type="button"
                   onClick={() => setFlippedCardId((curr) => (curr === activeCard.id ? null : activeCard.id))}
-                  className="folio-btn px-3 py-1.5 bg-folio-elevated border border-folio-line text-folio-text-sec text-xs"
+                  className="folio-btn min-h-[28px] px-3 py-1.5 bg-folio-elevated border border-folio-line-strong text-folio-text-sec text-xs"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
                   Virar cartão
@@ -160,7 +165,7 @@ export function ContasBancosScreen() {
                     setEditingAccount(activeCard);
                     setShowNewAccount(true);
                   }}
-                  className="folio-btn px-3 py-1.5 bg-folio-elevated border border-folio-line text-folio-text-sec text-xs"
+                  className="folio-btn min-h-[28px] px-3 py-1.5 bg-folio-elevated border border-folio-line-strong text-folio-text-sec text-xs"
                 >
                   <Pencil className="w-3.5 h-3.5" />
                   Editar
@@ -193,7 +198,7 @@ export function ContasBancosScreen() {
             return (
               <div
                 key={bank.id}
-                className="bg-folio-surface rounded-2xl p-5 space-y-3.5 border transition"
+                className="bg-folio-surface rounded-2xl p-5 space-y-3.5 border transition-colors duration-150"
                 style={{
                   borderColor: isNeg ? "var(--folio-aviso)" : "var(--folio-line)",
                   borderWidth: isNeg ? 1.5 : 1,
@@ -231,7 +236,7 @@ export function ContasBancosScreen() {
                         setEditingAccount(cc);
                         setShowNewAccount(true);
                       }}
-                      className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-left cursor-pointer transition ${
+                      className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-left cursor-pointer transition-colors duration-150 ${
                         isNeg ? "bg-folio-aviso-soft border-folio-aviso/40" : "bg-folio-elevated border-folio-line hover:border-folio-line-strong"
                       }`}
                     >
@@ -258,7 +263,7 @@ export function ContasBancosScreen() {
                           setSelectedCardId(c.id);
                           setRoute("faturas");
                         }}
-                        className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-folio-elevated border border-folio-line hover:border-folio-line-strong text-left cursor-pointer transition"
+                        className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-folio-elevated border border-folio-line hover:border-folio-line-strong text-left cursor-pointer transition-colors duration-150"
                       >
                         <div className="flex items-center gap-2.5">
                           <CreditCard className="w-4 h-4 shrink-0" style={{ color: st.textVar }} />
@@ -274,21 +279,21 @@ export function ContasBancosScreen() {
                 </div>
 
                 {/* Rodapé contextual do banco */}
-                <div className="flex items-center justify-between pt-1">
+                <div className="flex items-center justify-between pt-1 gap-2">
                   {isNeg && bankReserves.length > 0 ? (
                     <button
                       type="button"
                       onClick={() => setRoute("reservas")}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-folio-aviso-soft border border-folio-aviso/40 text-folio-aviso text-xs font-bold cursor-pointer"
+                      className="inline-flex items-center gap-1.5 min-h-[28px] px-3 py-1 rounded-full bg-folio-aviso-soft border border-folio-aviso/40 text-folio-aviso text-xs font-bold cursor-pointer tabular-nums"
                     >
-                      <TriangleAlert className="w-3.5 h-3.5" />
+                      <TriangleAlert className="w-3.5 h-3.5 shrink-0" />
                       Resgatar {formatBRL(Math.abs(cc?.balanceCents ?? 0))} da Reserva
                     </button>
                   ) : bankReserves.length > 0 ? (
                     <button
                       type="button"
                       onClick={() => setRoute("reservas")}
-                      className="text-xs font-semibold px-2.5 py-1 rounded-full cursor-pointer"
+                      className="inline-flex items-center min-h-[28px] text-xs font-semibold px-2.5 py-1 rounded-full cursor-pointer tabular-nums"
                       style={{ backgroundColor: st.softVar, color: st.textVar }}
                     >
                       {bankReserves.length} Reserva vinculada · {formatBRL(bankReserves.reduce((s, r) => s + r.balanceCents, 0))}
@@ -303,7 +308,7 @@ export function ContasBancosScreen() {
                       setEditingAccount(null);
                       setShowNewAccount(true);
                     }}
-                    className="text-xs font-bold text-folio-accent-text hover:underline cursor-pointer"
+                    className="inline-flex items-center min-h-[28px] px-2.5 rounded-lg text-xs font-bold text-folio-accent-text hover:bg-folio-accent-soft/60 cursor-pointer transition-colors duration-150"
                   >
                     + Conta
                   </button>
@@ -402,7 +407,7 @@ function NewBankModal({ bookId, onClose, onSaved }: { bookId: string; onClose: (
       <div className="animate-modal-in w-full max-w-md bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <h3 className="text-base font-bold text-folio-text">Novo banco</h3>
-          <button type="button" onClick={onClose} className="text-folio-muted hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
+          <button type="button" onClick={onClose} aria-label="Fechar" className="min-w-[28px] min-h-[28px] rounded-lg inline-flex items-center justify-center text-folio-muted hover:bg-folio-subtle hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
         </div>
         <div className="flex flex-wrap gap-2">
           {presets.map((p) => (
@@ -410,7 +415,7 @@ function NewBankModal({ bookId, onClose, onSaved }: { bookId: string; onClose: (
               key={p.slug}
               type="button"
               onClick={() => { setName(p.label); setMonogram(p.mono); setSlug(p.slug); setColor(p.color); }}
-              className="px-3 py-1.5 rounded-full text-xs font-bold text-white cursor-pointer"
+              className="min-h-[28px] px-3 py-1 rounded-full text-xs font-bold text-white cursor-pointer"
               style={{ backgroundColor: p.color }}
             >
               {p.label}
@@ -483,7 +488,7 @@ function AccountFormModal({
       <div className="animate-modal-in w-full max-w-lg bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4 my-auto" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <h3 className="text-base font-bold text-folio-text">{editing ? "Editar conta" : "Nova conta"}</h3>
-          <button type="button" onClick={onClose} className="text-folio-muted hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
+          <button type="button" onClick={onClose} aria-label="Fechar" className="min-w-[28px] min-h-[28px] rounded-lg inline-flex items-center justify-center text-folio-muted hover:bg-folio-subtle hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
         </div>
 
         {!editing && (

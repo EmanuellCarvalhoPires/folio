@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { AlertTriangle, Download, Lock, Pencil, Repeat, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
 import { formatBRL, type Account, type Bank, type Book, type Category, type Transaction } from "@folio/shared";
 import { api, downloadCsv } from "../api/client";
@@ -7,6 +7,14 @@ import { BANK_STYLES } from "./BankCard";
 import { StatusBadge } from "./StatusBadge";
 
 function ModalShell({ title, subtitle, onClose, children }: { title: string; subtitle?: string; onClose: () => void; children: React.ReactNode }) {
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 overflow-y-auto"
@@ -151,7 +159,7 @@ export function TransactionModal({
                 key={m}
                 type="button"
                 onClick={() => setMode(m)}
-                className={`py-2 rounded-lg text-xs font-bold transition cursor-pointer ${
+                className={`min-h-[32px] py-2 rounded-lg text-xs font-bold transition-colors duration-150 cursor-pointer ${
                   mode === m ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted hover:text-folio-text"
                 }`}
               >
@@ -169,7 +177,7 @@ export function TransactionModal({
             value={amountStr}
             onChange={(e) => setAmountStr(e.target.value)}
             placeholder="0,00"
-            className="w-full h-12 px-3.5 rounded-xl bg-folio-elevated border border-folio-line-strong focus:border-folio-accent focus:outline-none text-2xl font-bold tabular-nums text-folio-text"
+            className="w-full h-12 px-3.5 rounded-xl bg-folio-elevated border border-folio-line-strong focus:border-folio-accent text-2xl font-bold tabular-nums text-folio-text"
           />
         </div>
 
@@ -181,7 +189,7 @@ export function TransactionModal({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder={mode === "transfer" ? "Transferência entre contas" : "Ex.: Supermercado Carrefour"}
-              className="w-full h-11 px-3 rounded-lg bg-folio-surface border border-folio-line-strong focus:border-folio-accent focus:outline-none text-sm text-folio-text"
+              className="w-full h-11 px-3 rounded-lg bg-folio-surface border border-folio-line-strong focus:border-folio-accent text-sm text-folio-text"
             />
           </div>
           <div>
@@ -190,7 +198,7 @@ export function TransactionModal({
               type="date"
               value={date}
               onChange={(e) => setDate(e.target.value)}
-              className="w-full h-11 px-3 rounded-lg bg-folio-surface border border-folio-line-strong focus:border-folio-accent focus:outline-none text-sm text-folio-text"
+              className="w-full h-11 px-3 rounded-lg bg-folio-surface border border-folio-line-strong focus:border-folio-accent text-sm text-folio-text tabular-nums"
             />
           </div>
         </div>
@@ -213,7 +221,7 @@ export function TransactionModal({
                     key={a.id}
                     type="button"
                     onClick={() => setAccountId(a.id)}
-                    className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold transition cursor-pointer"
+                    className="inline-flex items-center gap-2 min-h-[32px] px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors duration-150 cursor-pointer"
                     style={{
                       backgroundColor: active ? st.softVar : "var(--folio-surface)",
                       borderColor: active ? st.ring : "var(--folio-line)",
@@ -298,7 +306,7 @@ export function TransactionModal({
                       key={p}
                       type="button"
                       onClick={() => setPlan(p)}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                      className={`min-h-[28px] px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
                         plan === p ? "bg-folio-surface text-folio-text" : "text-folio-muted"
                       }`}
                     >
@@ -346,7 +354,7 @@ export function TransactionModal({
           <button
             type="submit"
             disabled={saving}
-            className="folio-btn px-5 py-2.5 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-sm"
+            className="folio-btn min-w-[172px] px-5 py-2.5 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-sm"
           >
             {saving ? "Salvando..." : editing ? "Salvar alterações" : mode === "transfer" ? "Confirmar transferência" : "Salvar lançamento"}
           </button>
@@ -598,7 +606,7 @@ export function ConfirmDeleteModal({
                 setBusy(false);
               }
             }}
-            className="folio-btn px-5 py-2.5 bg-folio-despesa text-white text-sm"
+            className="folio-btn min-w-[188px] px-5 py-2.5 bg-folio-despesa text-white text-sm"
           >
             {busy ? "Apagando..." : "Apagar permanentemente"}
           </button>

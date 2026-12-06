@@ -16,6 +16,7 @@ export function ReservasScreen() {
   const { overview, activeBookId, refresh, showToast } = useApp();
   const [selectedReserveId, setSelectedReserveId] = useState<string | null>(null);
   const [bankFilter, setBankFilter] = useState("todos");
+  const [historyFilter, setHistoryFilter] = useState<"todos" | "aporte" | "resgate">("todos");
   const [moveModal, setMoveModal] = useState<{ reserve: Reserve; action: "aporte" | "resgate" } | null>(null);
   const [showNewReserve, setShowNewReserve] = useState(false);
 
@@ -52,7 +53,11 @@ export function ReservasScreen() {
     const monthlyYield = computeReserveMonthlyGrossYieldCents(selectedReserve.balanceCents, selectedReserve.cdiAnnualPct, selectedReserve.mode);
     const projection = computeReserveSixMonthProjection(selectedReserve.balanceCents, selectedReserve.cdiAnnualPct, selectedReserve.mode);
     const maxProj = projection[projection.length - 1]?.balanceCents || 1;
-    const history = overview.transactions.filter((t) => t.reserveId === selectedReserve.id);
+    const history = overview.transactions.filter((t) => {
+      if (t.reserveId !== selectedReserve.id) return false;
+      if (historyFilter === "todos") return true;
+      return t.transferSubtype === historyFilter;
+    });
 
     const ringRadius = 56;
     const ringCirc = 2 * Math.PI * ringRadius;
@@ -60,27 +65,30 @@ export function ReservasScreen() {
 
     return (
       <div className="space-y-6">
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <button
             type="button"
-            onClick={() => setSelectedReserveId(null)}
-            className="inline-flex items-center gap-2 text-sm font-semibold text-folio-text-sec hover:text-folio-text cursor-pointer"
+            onClick={() => {
+              setSelectedReserveId(null);
+              setHistoryFilter("todos");
+            }}
+            className="min-h-8 px-2 -ml-2 rounded-lg inline-flex items-center gap-2 text-sm font-semibold text-folio-text-sec hover:text-folio-text cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Reservas / <strong className="text-folio-text">{selectedReserve.name}</strong> ({bank?.name || "Banco"})</span>
+            <ArrowLeft className="w-4 h-4 shrink-0" />
+            <span>Voltar para Reservas · <strong className="text-folio-text">{selectedReserve.name}</strong> ({bank?.name || "Banco"})</span>
           </button>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setMoveModal({ reserve: selectedReserve, action: "resgate" })}
-              className="folio-btn px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-sm"
+              className="folio-btn min-h-9 px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-sm"
             >
               Resgatar
             </button>
             <button
               type="button"
               onClick={() => setMoveModal({ reserve: selectedReserve, action: "aporte" })}
-              className="folio-btn px-5 py-2 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-sm"
+              className="folio-btn min-h-9 px-5 py-2 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-sm"
             >
               Aportar
             </button>
@@ -104,7 +112,6 @@ export function ReservasScreen() {
                     strokeWidth="12"
                     strokeDasharray={`${ringDash} ${ringCirc}`}
                     strokeLinecap="round"
-                    className="transition-all duration-300 ease-out"
                   />
                 </svg>
                 <div className="absolute inset-0 flex flex-col items-center justify-center">
@@ -117,7 +124,7 @@ export function ReservasScreen() {
                 <div>
                   <div className="text-xs font-semibold text-folio-muted">Saldo guardado na Reserva</div>
                   <div className="text-3xl font-bold tracking-tight tabular-nums text-folio-text">{formatBRL(selectedReserve.balanceCents)}</div>
-                  <div className="text-xs text-folio-muted mt-0.5">
+                  <div className="text-xs text-folio-muted tabular-nums mt-0.5">
                     Meta {formatBRL(selectedReserve.goalCents)} {selectedReserve.goalDate ? `até ${selectedReserve.goalDate.split("-").reverse().join("/")}` : ""}
                   </div>
                 </div>
@@ -133,17 +140,17 @@ export function ReservasScreen() {
                         await refresh();
                         showToast({ text: `Modalidade alterada para ${m === "turbo" ? "Turbo (115% CDI)" : "Comum (100% CDI)"}` });
                       }}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 ${
+                      className={`min-h-8 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors duration-150 motion-reduce:transition-none cursor-pointer inline-flex items-center gap-1.5 ${
                         selectedReserve.mode === m ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted"
                       }`}
                     >
                       {m === "turbo" && <Sparkles className="w-3.5 h-3.5 text-folio-ia" />}
-                      <span>{m === "turbo" ? "Turbo (115% CDI)" : "Comum (100% CDI)"}</span>
+                      <span className="tabular-nums">{m === "turbo" ? "Turbo (115% CDI)" : "Comum (100% CDI)"}</span>
                     </button>
                   ))}
                 </div>
 
-                <div className="text-xs text-folio-receita font-semibold">
+                <div className="text-xs text-folio-receita font-semibold tabular-nums">
                   CDI {selectedReserve.cdiAnnualPct.toFixed(2).replace(".", ",")}% a.a. · Rendimento bruto estimado: + {formatBRL(monthlyYield)}/mês (sem IR e sem IOF)
                 </div>
               </div>
@@ -151,16 +158,36 @@ export function ReservasScreen() {
 
             {/* Histórico de Aportes e Resgates */}
             <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 space-y-3">
-              <h3 className="text-sm font-bold text-folio-text">Histórico de aportes e resgates</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-folio-text">Histórico de aportes e resgates</h3>
+                <div className="inline-flex items-center gap-1 p-1 bg-folio-subtle rounded-xl">
+                  {([
+                    ["todos", "Todos"],
+                    ["aporte", "Aportes"],
+                    ["resgate", "Resgates"],
+                  ] as const).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setHistoryFilter(id)}
+                      className={`min-h-8 px-3 py-1 rounded-lg text-xs font-semibold transition-colors duration-150 motion-reduce:transition-none cursor-pointer ${
+                        historyFilter === id ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted hover:text-folio-text"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               {history.length === 0 ? (
-                <div className="text-xs text-folio-muted py-4">Nenhum aporte ou resgate registrado neste mês.</div>
+                <div className="text-xs text-folio-muted py-4">Nenhum aporte ou resgate registrado neste filtro.</div>
               ) : (
                 <div className="divide-y divide-folio-line">
                   {history.map((h) => (
                     <div key={h.id} className="py-3 flex items-center justify-between text-sm">
                       <div>
                         <div className="font-semibold text-folio-text">{h.description}</div>
-                        <div className="text-xs text-folio-muted">{h.date.split("-").reverse().join("/")}</div>
+                        <div className="text-xs text-folio-muted tabular-nums">{h.date.split("-").reverse().join("/")}</div>
                       </div>
                       <span className={`font-bold tabular-nums ${h.transferSubtype === "aporte" ? "text-folio-receita" : "text-folio-aviso"}`}>
                         {h.transferSubtype === "aporte" ? "+ " : "- "}{formatBRL(h.amountCents)}
@@ -202,11 +229,11 @@ export function ReservasScreen() {
                   return (
                     <div key={p.monthOffset} className="flex flex-col items-center gap-1.5 h-full justify-end">
                       <div
-                        className="w-full rounded-t-md transition-all duration-300"
+                        className="w-full rounded-t-md transition-opacity duration-200 motion-reduce:transition-none"
                         style={{ height: `${hPct}%`, backgroundColor: st.badgeBg, opacity: 0.45 + p.monthOffset * 0.09 }}
                         title={`+${p.monthOffset}m: ${formatBRL(p.balanceCents)}`}
                       />
-                      <span className="text-[10px] font-semibold text-folio-muted">+{p.monthOffset}m</span>
+                      <span className="text-[10px] font-semibold tabular-nums text-folio-muted">+{p.monthOffset}m</span>
                     </div>
                   );
                 })}
@@ -276,12 +303,12 @@ export function ReservasScreen() {
         <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 space-y-2">
           <div className="flex items-center justify-between text-xs font-semibold text-folio-muted">
             <span>Progresso geral das metas</span>
-            <span className="font-bold text-folio-text">{overallPct}%</span>
+            <span className="font-bold tabular-nums text-folio-text">{overallPct}%</span>
           </div>
           <div className="w-full h-2.5 rounded-full bg-folio-subtle overflow-hidden">
-            <div className="h-full bg-folio-accent rounded-full transition-all duration-300" style={{ width: `${overallPct}%` }} />
+            <div className="h-full bg-folio-accent rounded-full" style={{ width: `${overallPct}%` }} />
           </div>
-          <div className="text-xs text-folio-muted">{formatBRL(totalSaved)} de {formatBRL(totalGoal)}</div>
+          <div className="text-xs tabular-nums text-folio-muted">{formatBRL(totalSaved)} de {formatBRL(totalGoal)}</div>
         </div>
       </div>
 
@@ -312,8 +339,16 @@ export function ReservasScreen() {
             return (
               <div
                 key={r.id}
+                role="button"
+                tabIndex={0}
                 onClick={() => setSelectedReserveId(r.id)}
-                className="bg-folio-surface border border-folio-line hover:border-folio-line-strong rounded-2xl overflow-hidden cursor-pointer transition-all duration-150 hover:-translate-y-0.5"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setSelectedReserveId(r.id);
+                  }
+                }}
+                className="bg-folio-surface border border-folio-line hover:border-folio-line-strong rounded-2xl overflow-hidden cursor-pointer transition-transform duration-150 ease-out hover:-translate-y-0.5 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
               >
                 <div className="h-1 w-full" style={{ backgroundColor: st.badgeBg }} />
                 <div className="p-5 space-y-4">
@@ -337,19 +372,19 @@ export function ReservasScreen() {
                     <div className="flex items-baseline justify-between">
                       <div>
                         <span className="text-xl font-bold tabular-nums text-folio-text">{formatBRL(r.balanceCents)}</span>
-                        <span className="text-xs text-folio-muted ml-2">de {formatBRL(r.goalCents)}</span>
+                        <span className="text-xs tabular-nums text-folio-muted ml-2">de {formatBRL(r.goalCents)}</span>
                       </div>
                       <span className="text-xs font-bold tabular-nums" style={{ color: st.textVar }}>{pct}%</span>
                     </div>
                     <div className="w-full h-2 rounded-full bg-folio-subtle overflow-hidden">
-                      <div className="h-full rounded-full transition-all duration-300" style={{ width: `${pct}%`, backgroundColor: st.badgeBg }} />
+                      <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: st.badgeBg }} />
                     </div>
                   </div>
 
                   <div className="flex items-center justify-between pt-2 border-t border-folio-line">
                     <div>
-                      <div className="text-xs font-semibold text-folio-receita">+ {formatBRL(yieldMonth)}/mês bruto</div>
-                      <div className="text-[11px] text-folio-muted">{r.goalDate ? `Meta ${r.goalDate.split("-").reverse().join("/")}` : `CDI ${r.cdiAnnualPct}% a.a.`}</div>
+                      <div className="text-xs font-semibold tabular-nums text-folio-receita">+ {formatBRL(yieldMonth)}/mês bruto</div>
+                      <div className="text-[11px] tabular-nums text-folio-muted">{r.goalDate ? `Meta ${r.goalDate.split("-").reverse().join("/")}` : `CDI ${r.cdiAnnualPct}% a.a.`}</div>
                     </div>
                     <button
                       type="button"
@@ -357,7 +392,7 @@ export function ReservasScreen() {
                         e.stopPropagation();
                         setMoveModal({ reserve: r, action: "aporte" });
                       }}
-                      className="folio-btn px-3 py-1.5 bg-folio-accent-soft text-folio-accent-text text-xs"
+                      className="folio-btn min-h-8 px-3 py-1.5 bg-folio-accent-soft text-folio-accent-text text-xs"
                     >
                       + Aportar
                     </button>
@@ -427,12 +462,12 @@ function MoveReserveModal({
       <div className="animate-modal-in w-full max-w-md bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <h3 className="text-base font-bold text-folio-text">{action === "aporte" ? "Aportar na Reserva" : "Resgatar da Reserva"}</h3>
-          <button type="button" onClick={onClose} className="text-folio-muted hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
+          <button type="button" onClick={onClose} aria-label="Fechar" className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-folio-muted hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
         </div>
 
         <div className="p-3 rounded-xl bg-folio-elevated border border-folio-line text-xs flex items-center justify-between">
-          <span className="inline-flex items-center gap-1.5 font-semibold text-folio-text-sec">
-            <Landmark className="w-3.5 h-3.5" />
+          <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums text-folio-text-sec">
+            <Landmark className="w-3.5 h-3.5 shrink-0" />
             {action === "aporte" ? `Conta corrente (${formatBRL(checkingBalance)}) → ${reserve.name}` : `${reserve.name} (${formatBRL(reserve.balanceCents)}) → Conta corrente`}
           </span>
         </div>
@@ -440,9 +475,9 @@ function MoveReserveModal({
         <div>
           <label className="block text-xs font-semibold text-folio-text-sec mb-1.5">Valor (R$)</label>
           <input value={valStr} onChange={(e) => setValStr(e.target.value)} className="w-full h-12 px-3.5 rounded-xl bg-folio-elevated border border-folio-line-strong text-xl font-bold tabular-nums text-folio-text" />
-          <div className="flex gap-2 mt-2">
+          <div className="flex flex-wrap gap-2 mt-2">
             {[100, 200, 500, 1000].map((v) => (
-              <button key={v} type="button" onClick={() => setValStr(`${v},00`)} className="px-2.5 py-1 rounded-lg bg-folio-subtle text-folio-text-sec text-xs font-semibold cursor-pointer">
+              <button key={v} type="button" onClick={() => setValStr(`${v},00`)} className="min-h-8 px-3 py-1.5 rounded-lg bg-folio-subtle text-folio-text-sec text-xs font-semibold tabular-nums cursor-pointer">
                 R$ {v}
               </button>
             ))}
@@ -507,7 +542,7 @@ function NewReserveModal({
       <div className="animate-modal-in w-full max-w-md bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <h3 className="text-base font-bold text-folio-text">Nova reserva</h3>
-          <button type="button" onClick={onClose} className="text-folio-muted hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
+          <button type="button" onClick={onClose} aria-label="Fechar" className="min-w-8 min-h-8 inline-flex items-center justify-center rounded-lg text-folio-muted hover:text-folio-text cursor-pointer"><X className="w-4 h-4" /></button>
         </div>
         <div className="space-y-3">
           <div>

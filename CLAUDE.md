@@ -4,7 +4,7 @@ Monorepo cloud-ready do **Folio** (finanças pessoais, vários livros isolados, 
 
 ## Fonte Visual e Regras de Domínio
 
-- **Design aprovado no Pencil:** `C:\Users\Trabalho\Documents\Cofre\Projetos\Folio\Design\folio-v2.pen` (página `2026-12-03 - Folio v2` e `Design System`).
+- **Design aprovado no Pencil:** `C:\Users\Trabalho\Documents\Cofre\Projetos\Folio\Design\folio-v3.pen` (página `2026-12-05 - Folio v3` e `Design System`).
 - **Design System local:** `web/src/styles/tokens.css` (espelho exato do `Design System/project/tokens.css` aprovado).
 - **Vocabulário obrigatório (`GLOSSARY.md`):** Livro, Comercial, Banco, Conta corrente, Carteira, Cartão, Lançamento, Categoria, Etiqueta, Parcelamento, Parcela, Recorrência, Fatura, Estorno, **Reserva** (nunca *Caixinha*), Aporte, Resgate, Pix.
 - **Regras de negócio críticas:**

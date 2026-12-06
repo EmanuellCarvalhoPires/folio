@@ -12,6 +12,7 @@
   --color-folio-muted: var(--folio-muted);
   --color-folio-line: var(--folio-line);
   --color-folio-line-strong: var(--folio-line-strong);
+  --color-folio-focus-ring: var(--folio-focus-ring);
 
   --color-folio-accent: var(--folio-accent);
   --color-folio-accent-hover: var(--folio-accent-hover);
@@ -71,8 +72,19 @@ body {
   transform: scale(0.97) translateY(1px);
 }
 .folio-btn:focus-visible {
-  outline: 2px solid var(--folio-accent);
+  outline: 2px solid var(--folio-focus-ring);
   outline-offset: 2px;
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--folio-focus-ring);
+  outline-offset: 2px;
+  scroll-margin-top: 80px;
 }
 .folio-btn:disabled {
   opacity: 0.45;

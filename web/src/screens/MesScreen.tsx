@@ -123,10 +123,10 @@ export function MesScreen({
                 key={acc.id}
                 type="button"
                 onClick={() => setRoute("contas")}
-                className="inline-flex items-center gap-2 px-3 py-2 rounded-full bg-folio-aviso-soft border border-folio-aviso/40 text-folio-aviso text-xs font-semibold cursor-pointer hover:opacity-90 transition"
+                className="inline-flex items-center gap-2 min-h-[32px] px-3 py-1.5 rounded-full bg-folio-aviso-soft border border-folio-aviso/40 text-folio-aviso text-xs font-semibold cursor-pointer hover:opacity-90 transition-opacity duration-150"
               >
-                <TriangleAlert className="w-3.5 h-3.5" />
-                <span>{b?.name || acc.name} · {formatBRL(acc.balanceCents)} · Saldo negativo</span>
+                <TriangleAlert className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate tabular-nums">{b?.name || acc.name} · {formatBRL(acc.balanceCents)} · Saldo negativo</span>
               </button>
             );
           })}
@@ -183,10 +183,10 @@ export function MesScreen({
           <div className="text-[22px] font-bold tracking-tight tabular-nums text-folio-despesa">
             {formatBRL(summary.expenseCents)}
           </div>
-          <div className="text-xs text-folio-muted">{expenseRatio}% das receitas</div>
+          <div className="text-xs text-folio-muted tabular-nums">{expenseRatio}% das receitas</div>
         </div>
 
-        <div className="lg:col-span-3 xl:col-span-2 bg-folio-surface border-[1.5px] border-folio-accent rounded-2xl p-5 flex flex-col justify-between gap-3">
+        <div className="lg:col-span-3 xl:col-span-2 bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-folio-muted">Economia · Saldo</span>
             <span className="w-8 h-8 rounded-lg bg-folio-accent-soft text-folio-accent-text flex items-center justify-center">
@@ -196,7 +196,7 @@ export function MesScreen({
           <div className={`text-[22px] font-bold tracking-tight tabular-nums ${summary.netCents >= 0 ? "text-folio-accent-text" : "text-folio-despesa"}`}>
             {formatBRL(summary.netCents)}
           </div>
-          <div className="text-xs font-semibold text-folio-receita">
+          <div className="text-xs font-semibold text-folio-receita tabular-nums">
             {summary.savingsPct >= 0 ? `+${summary.savingsPct}% economizado` : `${summary.savingsPct}% déficit`}
           </div>
         </div>
@@ -217,7 +217,7 @@ export function MesScreen({
               key={bank.id}
               type="button"
               onClick={() => setActiveBankFilter(isSelected ? "todos" : bank.slug)}
-              className="text-left bg-folio-surface rounded-xl p-3.5 border transition-all duration-150 cursor-pointer hover:-translate-y-0.5"
+              className="text-left bg-folio-surface rounded-xl p-3.5 border transition-transform duration-150 cursor-pointer hover:-translate-y-0.5"
               style={{
                 borderColor: isSelected ? st.ring : isNeg ? "var(--folio-aviso)" : "var(--folio-line)",
                 borderWidth: isSelected || isNeg ? 1.5 : 1,
@@ -236,7 +236,7 @@ export function MesScreen({
               <div className={`text-sm font-bold tabular-nums ${isNeg ? "text-folio-aviso" : "text-folio-text"}`}>
                 {cc ? formatBRL(cc.balanceCents) : "—"}
               </div>
-              <div className="text-[11px] text-folio-muted mt-0.5 truncate">
+              <div className="text-[11px] text-folio-muted mt-0.5 truncate tabular-nums">
                 {isNeg ? "Saldo negativo" : inv ? `Fatura ${formatBRL(inv.totalCents)}` : "Conta corrente"}
               </div>
             </button>
@@ -247,20 +247,20 @@ export function MesScreen({
           <button
             type="button"
             onClick={() => setActiveBankFilter(activeBankFilter === "carteira" ? "todos" : "carteira")}
-            className="text-left bg-folio-surface rounded-xl p-3.5 border transition-all duration-150 cursor-pointer hover:-translate-y-0.5"
+            className="text-left bg-folio-surface rounded-xl p-3.5 border transition-transform duration-150 cursor-pointer hover:-translate-y-0.5"
             style={{
               borderColor: activeBankFilter === "carteira" ? "var(--bank-wallet)" : "var(--folio-line)",
               borderWidth: activeBankFilter === "carteira" ? 1.5 : 1,
             }}
           >
             <div className="flex items-center gap-2 mb-2">
-              <span className="w-6 h-6 rounded-md bg-folio-subtle text-folio-text-sec flex items-center justify-center">
+              <span className="w-6 h-6 rounded-md bg-folio-subtle text-folio-text-sec flex items-center justify-center shrink-0">
                 <Wallet className="w-3.5 h-3.5" />
               </span>
-              <span className="text-xs font-bold text-folio-text">Carteira</span>
+              <span className="text-xs font-bold text-folio-text truncate">Carteira</span>
             </div>
             <div className="text-sm font-bold tabular-nums text-folio-text">{formatBRL(walletAcc.balanceCents)}</div>
-            <div className="text-[11px] text-folio-muted mt-0.5">Dinheiro vivo</div>
+            <div className="text-[11px] text-folio-muted mt-0.5 truncate">Dinheiro vivo</div>
           </button>
         )}
       </div>
@@ -279,7 +279,7 @@ export function MesScreen({
                 key={id}
                 type="button"
                 onClick={() => setTab(id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                className={`min-h-[28px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors duration-150 cursor-pointer tabular-nums ${
                   tab === id ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted hover:text-folio-text"
                 }`}
               >
@@ -296,14 +296,14 @@ export function MesScreen({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Buscar lançamento, categoria ou #etiqueta..."
-                className="w-full h-9 pl-9 pr-3 rounded-lg bg-folio-elevated border border-folio-line text-xs text-folio-text focus:border-folio-accent focus:outline-none"
+                className="w-full h-9 pl-9 pr-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs text-folio-text focus:border-folio-accent"
               />
             </div>
             <select
               aria-label="Ordenar por"
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as "date" | "amount")}
-              className="h-9 px-2.5 rounded-lg bg-folio-elevated border border-folio-line text-xs font-semibold text-folio-text-sec"
+              className="h-9 px-2.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs font-semibold text-folio-text-sec"
             >
               <option value="date">Mais recentes</option>
               <option value="amount">Maior valor</option>
@@ -336,7 +336,7 @@ export function MesScreen({
             onAction={onNewTransaction}
           />
         ) : (
-          <div className="space-y-2">
+          <div className="flex flex-col">
             {filtered.map((tx) => {
               const acc = accById.get(tx.accountId);
               const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
@@ -350,10 +350,10 @@ export function MesScreen({
                   key={tx.id}
                   type="button"
                   onClick={() => onSelectTransaction(tx)}
-                  className={`w-full text-left flex items-center justify-between gap-3 px-4 py-3.5 rounded-xl border transition-all duration-150 cursor-pointer hover:bg-folio-elevated ${
+                  className={`w-full min-h-[56px] text-left flex items-center justify-between gap-3 px-4 py-3.5 transition-colors duration-150 cursor-pointer hover:bg-folio-elevated ${
                     isAiHighlight
-                      ? "bg-folio-ia-soft/60 border-folio-ia/60 animate-ai-row"
-                      : "bg-folio-surface border-folio-line"
+                      ? "rounded-xl bg-folio-ia-soft border border-folio-ia animate-ai-row my-1"
+                      : "bg-folio-surface border-b border-folio-line last:border-b-0"
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
@@ -368,8 +368,8 @@ export function MesScreen({
                         {tx.description}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 mt-1 text-xs">
-                        <span className="text-folio-muted">{tx.date.split("-").reverse().join("/")}</span>
-                        {cat && <span className="font-semibold text-folio-text-sec">{cat.name}</span>}
+                        <span className="text-folio-muted tabular-nums">{tx.date.split("-").reverse().join("/")}</span>
+                        {cat && <span className="font-semibold text-folio-text-sec truncate max-w-[160px]">{cat.name}</span>}
                         <span
                           className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
                           style={{ backgroundColor: st.softVar, color: st.textVar }}

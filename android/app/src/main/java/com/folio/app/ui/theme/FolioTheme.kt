@@ -2,7 +2,7 @@ package com.folio.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Tokens espelhados 1:1 do Design System aprovado (folio-v2.pen)
+// Tokens espelhados 1:1 do Design System aprovado (folio-v3.pen)
 object FolioLightTokens {
     val Bg = Color(0xFFF2F5F8)
     val Surface = Color(0xFFFFFFFF)
@@ -13,6 +13,8 @@ object FolioLightTokens {
     val Accent = Color(0xFF0D6E6B)
     val OnAccent = Color(0xFFFFFFFF)
     val Line = Color(0xFFD8E1EA)
+    val LineStrong = Color(0xFF7B8C9F)
+    val FocusRing = Color(0xFF0D6E6B)
     val Receita = Color(0xFF157347)
     val Despesa = Color(0xFFB91C1C)
     val Aviso = Color(0xFF9A5B00)
@@ -32,6 +34,8 @@ object FolioDarkTokens {
     val Accent = Color(0xFF38B8AE)
     val OnAccent = Color(0xFF071E1D)
     val Line = Color(0xFF273444)
+    val LineStrong = Color(0xFF5E738B)
+    val FocusRing = Color(0xFF53CCC2)
     val Receita = Color(0xFF5CD69C)
     val Despesa = Color(0xFFF88B8B)
     val Aviso = Color(0xFFF2C464)

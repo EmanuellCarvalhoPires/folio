@@ -60,10 +60,10 @@ export function AndroidShell({
   }, [transactions, tab, activeBankFilter, query, accById, bankById]);
 
   return (
-    <div className="min-h-screen bg-folio-bg pb-24">
+    <div className="min-h-dvh bg-folio-bg pb-24 overflow-x-clip">
       {/* TopBar estilo Simple Finances */}
       <header className="sticky top-0 z-30 bg-folio-bg/95 backdrop-blur-sm px-4 py-3 flex items-center justify-between gap-2 border-b border-folio-line">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2 shrink-0">
           <div className="w-9 h-9 rounded-xl bg-folio-accent flex items-center justify-center text-folio-on-accent">
             <Wallet className="w-5 h-5" />
           </div>
@@ -73,11 +73,11 @@ export function AndroidShell({
         <button
           type="button"
           onClick={() => setShowBookSheet(true)}
-          className="min-h-[44px] px-3.5 rounded-full bg-folio-surface border-[1.5px] border-folio-accent/60 inline-flex items-center gap-2 text-xs font-bold text-folio-text cursor-pointer"
+          className="min-h-[44px] min-w-[44px] max-w-[160px] px-3 rounded-full bg-folio-surface border-[1.5px] border-folio-accent/60 inline-flex items-center gap-2 text-xs font-bold text-folio-text cursor-pointer"
         >
-          <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: activeBook?.color || "var(--folio-accent)" }} />
-          <span>{activeBook?.name || "Livro"}</span>
-          <ChevronDown className="w-3.5 h-3.5 text-folio-accent-text" />
+          <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: activeBook?.color || "var(--folio-accent)" }} />
+          <span className="truncate">{activeBook?.name || "Livro"}</span>
+          <ChevronDown className="w-3.5 h-3.5 shrink-0 text-folio-accent-text" />
         </button>
 
         <button
@@ -85,7 +85,7 @@ export function AndroidShell({
           onClick={logout}
           title="Sair da conta"
           aria-label="Sair da conta"
-          className="w-11 h-11 rounded-full bg-folio-surface border border-folio-line flex items-center justify-center text-xs font-bold text-folio-accent-text cursor-pointer"
+          className="min-w-[44px] min-h-[44px] w-11 h-11 shrink-0 rounded-full bg-folio-surface border border-folio-line flex items-center justify-center text-xs font-bold text-folio-accent-text cursor-pointer"
         >
           {user?.name?.slice(0, 2).toUpperCase() || "FO"}
         </button>
@@ -134,12 +134,12 @@ export function AndroidShell({
             </div>
 
             {/* Strip rápido de bancos (44px touch targets) */}
-            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            <div className="flex items-center gap-2 overflow-x-auto pb-1 max-w-full">
               <BankChip slug="todos" label="Todos" selected={activeBankFilter === "todos"} onClick={() => setActiveBankFilter("todos")} compact />
               {banks.map((b) => (
                 <BankChip key={b.id} slug={b.slug} monogram={b.monogram} label={b.monogram} selected={activeBankFilter === b.slug} onClick={() => setActiveBankFilter(b.slug)} compact />
               ))}
-              <BankChip slug="carteira" label="Cart." selected={activeBankFilter === "carteira"} onClick={() => setActiveBankFilter("carteira")} compact />
+              <BankChip slug="carteira" label="Carteira" selected={activeBankFilter === "carteira"} onClick={() => setActiveBankFilter("carteira")} compact />
             </div>
 
             {/* Abas segmentadas */}
@@ -153,7 +153,7 @@ export function AndroidShell({
                   key={id}
                   type="button"
                   onClick={() => setTab(id)}
-                  className={`min-h-[44px] rounded-lg text-xs font-bold cursor-pointer transition ${
+                  className={`min-h-[44px] min-w-[44px] px-1.5 rounded-lg text-xs font-bold tabular-nums truncate cursor-pointer transition-colors duration-150 motion-reduce:transition-none ${
                     tab === id ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted"
                   }`}
                 >
@@ -170,7 +170,7 @@ export function AndroidShell({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Buscar por descrição ou etiqueta..."
-                className="w-full h-11 pl-10 pr-3 rounded-xl bg-folio-surface border border-folio-line text-sm text-folio-text"
+                className="w-full min-h-[44px] h-11 pl-10 pr-3 rounded-xl bg-folio-surface border border-folio-line-strong text-sm text-folio-text"
               />
             </div>
 
@@ -178,7 +178,7 @@ export function AndroidShell({
             {filtered.length === 0 ? (
               <EmptyState title="Nenhum lançamento neste mês" description="Toque no botão + abaixo para criar o primeiro lançamento." />
             ) : (
-              <div className="space-y-2.5">
+              <div className="bg-folio-surface rounded-xl border border-folio-line divide-y divide-folio-line overflow-hidden">
                 {filtered.map((tx) => {
                   const acc = accById.get(tx.accountId);
                   const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
@@ -189,7 +189,7 @@ export function AndroidShell({
                       key={tx.id}
                       type="button"
                       onClick={() => onSelectTransaction(tx)}
-                      className="w-full min-h-[64px] text-left bg-folio-surface border border-folio-line rounded-2xl p-3.5 flex items-center justify-between gap-3 cursor-pointer"
+                      className="w-full min-h-[64px] min-w-[44px] text-left px-3.5 py-3 flex items-center justify-between gap-3 cursor-pointer hover:bg-folio-elevated/60 transition-colors duration-150 motion-reduce:transition-none"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <span className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: st.softVar, color: st.textVar }}>
@@ -197,9 +197,9 @@ export function AndroidShell({
                         </span>
                         <div className="min-w-0">
                           <div className="text-sm font-semibold text-folio-text truncate">{tx.description}</div>
-                          <div className="flex items-center gap-1.5 text-xs text-folio-muted mt-0.5">
-                            <span>{tx.date.slice(5).split("-").reverse().join("/")}</span>
-                            {cat && <span>· {cat.name}</span>}
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-folio-muted mt-0.5">
+                            <span className="tabular-nums">{tx.date.slice(5).split("-").reverse().join("/")}</span>
+                            {cat && <span className="truncate max-w-[110px]">· {cat.name}</span>}
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold" style={{ backgroundColor: st.softVar, color: st.textVar }}>
                               {bank?.monogram || "R$"}
                             </span>
@@ -234,7 +234,7 @@ export function AndroidShell({
           <div className="animate-sheet-up w-full max-w-lg bg-folio-surface rounded-t-3xl p-5 space-y-4 border-t border-folio-line" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-folio-text">Meus Livros</h3>
-              <button type="button" onClick={() => setShowBookSheet(false)} className="w-11 h-11 flex items-center justify-center text-folio-muted cursor-pointer">
+              <button type="button" onClick={() => setShowBookSheet(false)} aria-label="Fechar" className="min-w-[44px] min-h-[44px] w-11 h-11 flex items-center justify-center text-folio-muted cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
