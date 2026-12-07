@@ -16,6 +16,8 @@ services:
       SEED_DEMO: ${SEED_DEMO:-false}
       TRUST_PROXY: "true"
       CORS_ORIGIN: ${CORS_ORIGIN:-https://136-248-95-41.sslip.io,http://tauri.localhost,https://tauri.localhost}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://136-248-95-41.sslip.io}
+      OPEN_FINANCE_DAILY_SYNC: ${OPEN_FINANCE_DAILY_SYNC:-true}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
       interval: 15s

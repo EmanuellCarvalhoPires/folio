@@ -661,6 +661,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       await exec.run("DELETE FROM invoice_states WHERE card_id = $1", [c.id]);
     }
     for (const tbl of [
+      "open_finance_mappings",
       "transactions",
       "reserves",
       "investments",
@@ -697,6 +698,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       }
     }
     for (const acc of bankAccounts) {
+      await exec.run("DELETE FROM open_finance_mappings WHERE book_id = $1 AND folio_account_id = $2", [bookId, acc.id]);
       if (acc.type === "card") {
         await exec.run("DELETE FROM invoice_states WHERE card_id = $1", [acc.id]);
         await exec.run("DELETE FROM transactions WHERE book_id = $1 AND destination_account_id = $2", [bookId, acc.id]);
@@ -723,6 +725,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
         );
       }
     }
+    await exec.run("DELETE FROM open_finance_mappings WHERE book_id = $1 AND folio_account_id = $2", [bookId, accountId]);
     if (acc.type === "card") {
       await exec.run("DELETE FROM invoice_states WHERE card_id = $1", [accountId]);
       await exec.run("DELETE FROM transactions WHERE book_id = $1 AND destination_account_id = $2", [bookId, accountId]);
@@ -2830,6 +2833,56 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
         filename: `folio-${book.name.toLowerCase()}.csv`,
         content: "\uFEFF" + header + lines.join("\n"),
       };
+    },
+
+    /**
+     * Seam interno para o adaptador Open Finance (ADR-0007):
+     * reconcilia o saldo real reportado pelo banco na conta vinculada (ajustando initial_balance_cents
+     * para preservar a derivação matemática do livro) e atualiza metadados de limite/fechamento de cartão.
+     */
+    async reconcileOpenFinanceAccount(
+      bookId: string,
+      accountId: string,
+      opts: {
+        realBalanceCents?: number;
+        limitCents?: number | null;
+        closingDay?: number | null;
+        dueDay?: number | null;
+      }
+    ): Promise<Account> {
+      return db.withTransaction(async (tx) => {
+        const stateBefore = await computeBookState(tx, bookId);
+        const current = stateBefore.accounts.find((a) => a.id === accountId);
+        if (!current) {
+          throw new LedgerError("Conta vinculada ao Open Finance não encontrada.", 404);
+        }
+
+        if (current.type === "checking" && opts.realBalanceCents !== undefined) {
+          const delta = opts.realBalanceCents - current.balanceCents;
+          if (delta !== 0) {
+            const nextInitial = current.initialBalanceCents + delta;
+            await tx.run("UPDATE accounts SET initial_balance_cents = $1, balance_cents = $2 WHERE id = $3", [
+              nextInitial,
+              opts.realBalanceCents,
+              accountId,
+            ]);
+          }
+        } else if (current.type === "card") {
+          const nextLimit =
+            opts.limitCents != null && opts.limitCents > 0 ? opts.limitCents : current.limitCents ?? null;
+          const nextClosing = current.closingDay ?? opts.closingDay ?? null;
+          const nextDue = current.dueDay ?? opts.dueDay ?? null;
+          await tx.run("UPDATE accounts SET limit_cents = $1, closing_day = $2, due_day = $3 WHERE id = $4", [
+            nextLimit,
+            nextClosing,
+            nextDue,
+            accountId,
+          ]);
+        }
+
+        const synced = await syncAccountBalances(tx, bookId);
+        return synced.find((a) => a.id === accountId)!;
+      });
     },
   };
 }

@@ -15,6 +15,11 @@ export interface ServerConfig {
   rateLimitEnabled: boolean;
   rateLimitMaxAuth: number;
   rateLimitMaxMcp: number;
+  publicBaseUrl: string;
+  pluggyClientId: string;
+  pluggyClientSecret: string;
+  pluggyWebhookSecret: string;
+  openFinanceDailySyncEnabled: boolean;
 }
 
 export interface ServerConfigOverrides {
@@ -31,6 +36,11 @@ export interface ServerConfigOverrides {
   rateLimitEnabled?: boolean;
   rateLimitMaxAuth?: number;
   rateLimitMaxMcp?: number;
+  publicBaseUrl?: string;
+  pluggyClientId?: string;
+  pluggyClientSecret?: string;
+  pluggyWebhookSecret?: string;
+  openFinanceDailySyncEnabled?: boolean;
 }
 
 function parseBool(value: string | undefined, fallback: boolean): boolean {
@@ -85,6 +95,12 @@ export function loadConfig(
     overrides.rateLimitEnabled ?? parseBool(env.RATE_LIMIT_ENABLED, nodeEnv !== "test");
   const rateLimitMaxAuth = overrides.rateLimitMaxAuth ?? Number(env.RATE_LIMIT_MAX_AUTH || 20);
   const rateLimitMaxMcp = overrides.rateLimitMaxMcp ?? Number(env.RATE_LIMIT_MAX_MCP || 120);
+  const publicBaseUrl = (overrides.publicBaseUrl ?? env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  const pluggyClientId = (overrides.pluggyClientId ?? env.PLUGGY_CLIENT_ID ?? "").trim();
+  const pluggyClientSecret = (overrides.pluggyClientSecret ?? env.PLUGGY_CLIENT_SECRET ?? "").trim();
+  const pluggyWebhookSecret = (overrides.pluggyWebhookSecret ?? env.PLUGGY_WEBHOOK_SECRET ?? "").trim();
+  const openFinanceDailySyncEnabled =
+    overrides.openFinanceDailySyncEnabled ?? parseBool(env.OPEN_FINANCE_DAILY_SYNC, nodeEnv !== "test");
 
   return {
     nodeEnv,
@@ -101,5 +117,10 @@ export function loadConfig(
     rateLimitEnabled,
     rateLimitMaxAuth,
     rateLimitMaxMcp,
+    publicBaseUrl,
+    pluggyClientId,
+    pluggyClientSecret,
+    pluggyWebhookSecret,
+    openFinanceDailySyncEnabled,
   };
 }

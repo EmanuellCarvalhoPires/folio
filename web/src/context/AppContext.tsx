@@ -254,11 +254,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             setTimeout(() => setHighlightedAiTxId(null), 2600);
           }
         }
-        showToast({ text: `Grok Bot: ${data.summary}`, tone: "info" });
+        if (data.type === "open_finance_synced") {
+          refreshBooks();
+          showToast({ text: data.summary, tone: "success" });
+        } else {
+          showToast({ text: `Grok Bot: ${data.summary}`, tone: "info" });
+        }
       },
     });
     return () => controller.abort();
-  }, [user, activeBookId, refresh, showToast]);
+  }, [user, activeBookId, refresh, refreshBooks, showToast]);
 
   const setTheme = useCallback(async (t: "light" | "dark" | "system") => {
     setThemeState(t);

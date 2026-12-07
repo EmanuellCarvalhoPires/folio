@@ -9,6 +9,7 @@ import { loadConfig, type ServerConfig, type ServerConfigOverrides } from "./con
 import { createDb, type DbClient } from "./db.js";
 import { createAiEventBus, createAuth } from "./auth.js";
 import { createLedger, type Ledger } from "./ledger.js";
+import { createPluggyService, type PluggyHttpClient, type PluggyService } from "./pluggy.js";
 import { seedDemoIfEmpty } from "./seed.js";
 import { registerApiRoutes } from "./api.js";
 import { registerMcpRoute } from "./mcp.js";
@@ -16,14 +17,21 @@ import { registerMcpRoute } from "./mcp.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export async function createApp(
-  overrides?: ServerConfigOverrides
-): Promise<{ app: FastifyInstance; db: DbClient; ledger: Ledger; config: ServerConfig }> {
+  overrides?: ServerConfigOverrides & { pluggyClient?: PluggyHttpClient }
+): Promise<{ app: FastifyInstance; db: DbClient; ledger: Ledger; pluggy: PluggyService; config: ServerConfig }> {
   const config = loadConfig(process.env, overrides);
   const app = Fastify({ logger: false, trustProxy: config.trustProxy });
   const db = await createDb(config.databaseUrl);
   const auth = createAuth(config.jwtSecret);
   const eventBus = createAiEventBus();
   const ledger = createLedger(db, eventBus);
+  const pluggy = createPluggyService({
+    db,
+    ledger,
+    config,
+    eventBus,
+    client: overrides?.pluggyClient,
+  });
 
   if (config.seedDemo && config.demoPassword) {
     await seedDemoIfEmpty(db, config.demoPassword);
@@ -49,8 +57,17 @@ export async function createApp(
     timestamp: new Date().toISOString(),
   }));
 
-  await registerApiRoutes(app, { db, ledger, auth, config, eventBus });
+  await registerApiRoutes(app, { db, ledger, pluggy, auth, config, eventBus });
   await registerMcpRoute(app, { db, ledger, config });
+
+  // Cron diário de segurança do Open Finance (ADR-0007): verifica a cada hora se há contas >23h sem sync
+  let dailySyncTimer: NodeJS.Timeout | null = null;
+  if (config.openFinanceDailySyncEnabled) {
+    dailySyncTimer = setInterval(() => {
+      pluggy.runDailySafetySync().catch(() => undefined);
+    }, 60 * 60 * 1000);
+    dailySyncTimer.unref();
+  }
 
   // Em produção (Docker / VM Oracle), serve o frontend compilado web/dist
   const webDist = path.resolve(__dirname, "../../web/dist");
@@ -65,10 +82,11 @@ export async function createApp(
   }
 
   app.addHook("onClose", async () => {
+    if (dailySyncTimer) clearInterval(dailySyncTimer);
     await db.close();
   });
 
-  return { app, db, ledger, config };
+  return { app, db, ledger, pluggy, config };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

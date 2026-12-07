@@ -7,7 +7,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
-    "test": "tsx --test src/server.test.ts"
+    "test": "tsx --test src/server.test.ts src/pluggy.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.1",

@@ -14,10 +14,14 @@ import {
   type AuthService,
 } from "./auth.js";
 import { LedgerError, type Ledger } from "./ledger.js";
+import { PluggyError, type PluggyService } from "./pluggy.js";
 
 function handleLedgerError(reply: FastifyReply, err: unknown) {
   if (err instanceof LedgerError) {
     return reply.code(err.statusCode).send({ error: err.message, ...(err.extra ?? {}) });
+  }
+  if (err instanceof PluggyError) {
+    return reply.code(err.statusCode).send({ error: err.message });
   }
   throw err;
 }
@@ -30,9 +34,16 @@ function resolveAllowedOrigin(origin: string | undefined, corsOrigins: string[] 
 
 export async function registerApiRoutes(
   app: FastifyInstance,
-  deps: { db: DbClient; ledger: Ledger; auth: AuthService; config: ServerConfig; eventBus: AiEventBus }
+  deps: {
+    db: DbClient;
+    ledger: Ledger;
+    pluggy: PluggyService;
+    auth: AuthService;
+    config: ServerConfig;
+    eventBus: AiEventBus;
+  }
 ): Promise<void> {
-  const { db, ledger, auth, config, eventBus } = deps;
+  const { db, ledger, pluggy, auth, config, eventBus } = deps;
 
   const authRateLimit = config.rateLimitEnabled
     ? { config: { rateLimit: { max: config.rateLimitMaxAuth, timeWindow: "1 minute" } } }
@@ -932,5 +943,251 @@ export async function registerApiRoutes(
     } catch (err) {
       return handleLedgerError(reply, err);
     }
+  });
+
+  // === OPEN FINANCE BRASIL (MEU PLUGGY — ADR-0007) ===
+  await app.register(async (ofApp) => {
+    const parseRawJson = (
+      req: FastifyRequest,
+      body: string,
+      done: (err: Error | null, parsed?: unknown) => void
+    ) => {
+      (req as FastifyRequest & { rawBody?: string }).rawBody = body;
+      if (!body || !body.trim()) {
+        return done(null, {});
+      }
+      try {
+        done(null, JSON.parse(body));
+      } catch {
+        done(null, body);
+      }
+    };
+    ofApp.removeAllContentTypeParsers();
+    ofApp.addContentTypeParser("application/json", { parseAs: "string" }, parseRawJson);
+    ofApp.addContentTypeParser("*", { parseAs: "string" }, parseRawJson);
+
+    // Status geral: credenciais (sem segredos), conexões (items) e mapeamentos 1-para-1
+    ofApp.get("/api/open-finance/status", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      try {
+        return await pluggy.getStatus(user.id);
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Salva Client ID / Client Secret (criptografado AES-256-GCM) / Webhook Secret
+    ofApp.put("/api/open-finance/config", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const body = z
+        .object({
+          clientId: z.string().uuid("Client ID deve ser um UUID válido."),
+          clientSecret: z.string().min(8).optional(),
+          webhookSecret: z.string().min(8).optional(),
+          webhookUrl: z.string().url().nullable().optional(),
+          autoSyncEnabled: z.boolean().optional(),
+        })
+        .safeParse(req.body);
+      if (!body.success) {
+        return reply.code(400).send({ error: body.error.issues[0]?.message || "Configuração Open Finance inválida." });
+      }
+      try {
+        const saved = await pluggy.saveConfig(user.id, body.data);
+        return { ok: true, config: saved };
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Gera token de uso único (10 min) para provisionar Client Secret via AI Ecosystem / script seguro
+    ofApp.post("/api/open-finance/provision-token", authRateLimit, async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      return pluggy.createProvisionToken(user.id);
+    });
+
+    // Consome token de uso único e grava Client Secret criptografado + testa /auth no Pluggy
+    ofApp.post("/api/open-finance/provision", authRateLimit, async (req, reply) => {
+      const body = z
+        .object({
+          provisionToken: z.string().min(16),
+          clientId: z.string().uuid("Client ID deve ser um UUID válido."),
+          clientSecret: z.string().min(8),
+          webhookSecret: z.string().min(8).optional(),
+          webhookUrl: z.string().url().nullable().optional(),
+        })
+        .safeParse(req.body);
+      if (!body.success) {
+        return reply.code(400).send({ error: "Dados de provisionamento inválidos." });
+      }
+      try {
+        const res = await pluggy.provisionConfigWithToken(body.data);
+        return { ok: true, ...res };
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Testa autenticação real contra POST https://api.pluggy.ai/auth
+    ofApp.post("/api/open-finance/test", authRateLimit, async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      try {
+        return await pluggy.testConnection(user.id);
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Gera connect_token temporário (30 min) para abrir o Pluggy Connect Widget
+    ofApp.post("/api/open-finance/connect-token", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const body = z
+        .object({
+          itemId: z.string().uuid().optional(),
+          webhookUrl: z.string().url().optional(),
+        })
+        .optional()
+        .safeParse(req.body ?? undefined);
+      if (!body.success) return reply.code(400).send({ error: "Parâmetros inválidos para connect_token." });
+      try {
+        return await pluggy.createConnectToken(user.id, body.data);
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Registra webhook em tempo real no Pluggy apontando para esta instância do Folio
+    ofApp.post("/api/open-finance/webhook/register", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const body = z
+        .object({
+          webhookUrl: z.string().url().optional(),
+        })
+        .optional()
+        .safeParse(req.body ?? undefined);
+      if (!body.success) return reply.code(400).send({ error: "URL do webhook inválida." });
+      try {
+        return await pluggy.registerWebhook(user.id, body.data?.webhookUrl);
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Vincula um Item ID do Meu Pluggy e lista as contas bancárias/cartões disponíveis nele
+    ofApp.post("/api/open-finance/items", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const body = z
+        .object({
+          pluggyItemId: z.string().uuid("Informe um Item ID (UUID) válido do Pluggy."),
+        })
+        .safeParse(req.body);
+      if (!body.success) {
+        return reply.code(400).send({ error: body.error.issues[0]?.message || "Item ID inválido." });
+      }
+      try {
+        const res = await pluggy.addItem(user.id, body.data.pluggyItemId);
+        return reply.code(201).send(res);
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    ofApp.delete("/api/open-finance/items/:itemId", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const { itemId } = req.params as { itemId: string };
+      try {
+        await pluggy.removeItem(user.id, itemId);
+        return { ok: true };
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    ofApp.get("/api/open-finance/items/:itemId/accounts", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const { itemId } = req.params as { itemId: string };
+      try {
+        const accounts = await pluggy.listRemoteAccounts(user.id, itemId);
+        return { accounts };
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Mapeamento explícito 1-para-1 (ADR-0007)
+    ofApp.put("/api/open-finance/mappings", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const body = z
+        .object({
+          pluggyItemId: z.string().uuid(),
+          pluggyAccountId: z.string().min(1),
+          pluggyAccountName: z.string().min(1),
+          pluggyAccountType: z.enum(["BANK", "CREDIT"]),
+          bookId: z.string().min(1),
+          folioAccountId: z.string().min(1),
+        })
+        .safeParse(req.body);
+      if (!body.success) return reply.code(400).send({ error: "Dados de mapeamento inválidos." });
+      try {
+        const mapping = await pluggy.saveMapping(user.id, body.data);
+        return { mapping };
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    ofApp.delete("/api/open-finance/mappings/:mappingId", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const { mappingId } = req.params as { mappingId: string };
+      try {
+        await pluggy.deleteMapping(user.id, mappingId);
+        return { ok: true };
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Botão "Sincronizar agora" (ADR-0007)
+    ofApp.post("/api/open-finance/sync", async (req, reply) => {
+      const user = await requireUser(req, reply);
+      if (!user) return;
+      const body = z
+        .object({
+          itemId: z.string().uuid().optional(),
+          mappingId: z.string().min(1).optional(),
+          fromDays: z.number().int().min(1).max(365).optional(),
+          triggerRefresh: z.boolean().optional(),
+        })
+        .optional()
+        .safeParse(req.body ?? undefined);
+      if (!body.success) return reply.code(400).send({ error: "Parâmetros de sincronização inválidos." });
+      try {
+        return await pluggy.sync(user.id, body.data);
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
+
+    // Webhook em tempo real do Pluggy (rota pública autenticada via HMAC X-Pluggy-Signature ou X-Folio-Webhook-Token)
+    ofApp.post("/api/open-finance/webhook", authRateLimit, async (req, reply) => {
+      const rawBody =
+        (req as FastifyRequest & { rawBody?: string }).rawBody ??
+        (typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? {}));
+      try {
+        return await pluggy.handleWebhook(rawBody, req.headers);
+      } catch (err) {
+        return handleLedgerError(reply, err);
+      }
+    });
   });
 }

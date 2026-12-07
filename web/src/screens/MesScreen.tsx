@@ -15,6 +15,7 @@ import {
   Pencil,
   PiggyBank,
   Plus,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Tag,
@@ -81,7 +82,10 @@ const BANK_CHIP_STYLE: Record<BankSlug | "wallet", { bg: string; text: string }>
 };
 
 function isOpenFinanceTx(tx: Transaction): boolean {
-  return tx.tags.some((t) => t.toLowerCase() === "open-finance" || t.toLowerCase() === "open_finance");
+  return (
+    tx.source === "open_finance" ||
+    tx.tags.some((t) => t.toLowerCase() === "open-finance" || t.toLowerCase() === "open_finance")
+  );
 }
 
 function formatShortDate(iso: string): string {
@@ -158,6 +162,42 @@ export function MesScreen({
   const [query, setQuery] = useState("");
   const [sortLevels, setSortLevels] = useState<SortLevel[]>([{ col: "date", dir: "desc" }]);
   const [groupDepth, setGroupDepth] = useState<0 | 1 | 2>(0);
+  const [hasOpenFinanceMappings, setHasOpenFinanceMappings] = useState(false);
+  const [syncingOpenFinance, setSyncingOpenFinance] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getOpenFinanceStatus()
+      .then((res) => {
+        if (active) setHasOpenFinanceMappings(res.config.configured && res.mappings.length > 0);
+      })
+      .catch(() => {
+        if (active) setHasOpenFinanceMappings(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeBookId]);
+
+  const handleSyncOpenFinance = async () => {
+    setSyncingOpenFinance(true);
+    try {
+      const res = await api.syncOpenFinance();
+      await refresh();
+      showToast({
+        text:
+          res.errors.length > 0
+            ? `Open Finance: ${res.errors[0]}`
+            : `Open Finance sincronizado: ${res.importedCount} novo(s), ${res.updatedCount} atualizado(s).`,
+        tone: res.errors.length > 0 ? "error" : "success",
+      });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    } finally {
+      setSyncingOpenFinance(false);
+    }
+  };
 
   const filterWrapRef = useRef<HTMLDivElement | null>(null);
   const sortWrapRef = useRef<HTMLDivElement | null>(null);
@@ -543,6 +583,18 @@ export function MesScreen({
               </span>
             )}
           </button>
+
+          {hasOpenFinanceMappings && (
+            <button
+              type="button"
+              disabled={syncingOpenFinance}
+              onClick={handleSyncOpenFinance}
+              className="folio-btn min-h-[34px] px-3.5 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs hover:bg-folio-elevated"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingOpenFinance ? "animate-spin" : ""}`} />
+              {syncingOpenFinance ? "Sincronizando..." : "Sincronizar"}
+            </button>
+          )}
 
           <button
             type="button"

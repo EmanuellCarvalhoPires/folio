@@ -9,7 +9,14 @@ import type {
   InvoiceStatus,
   McpTokenInfo,
   MonthSummary,
+  OpenFinanceConfigStatus,
+  OpenFinanceItem,
+  OpenFinanceMapping,
+  OpenFinanceRemoteAccount,
+  OpenFinanceStatusResponse,
+  OpenFinanceSyncResult,
   PatrimonySummary,
+  PluggyAccountType,
   Reserve,
   Tag,
   Transaction,
@@ -207,6 +214,62 @@ export const api = {
   getMcpTokens: () => request<{ tokens: McpTokenInfo[] }>("/api/mcp/tokens"),
   createMcpToken: (label: string) => request<{ token: McpTokenInfo; rawToken: string }>("/api/mcp/tokens", { method: "POST", body: JSON.stringify({ label }) }),
   deleteMcpToken: (tokenId: string) => request<{ ok: boolean }>(`/api/mcp/tokens/${tokenId}`, { method: "DELETE" }),
+
+  // Open Finance Brasil (Meu Pluggy — ADR-0007)
+  getOpenFinanceStatus: () => request<OpenFinanceStatusResponse>("/api/open-finance/status"),
+  saveOpenFinanceConfig: (data: {
+    clientId: string;
+    clientSecret?: string;
+    webhookSecret?: string;
+    webhookUrl?: string | null;
+    autoSyncEnabled?: boolean;
+  }) =>
+    request<{ ok: boolean; config: OpenFinanceConfigStatus }>("/api/open-finance/config", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  testOpenFinanceConnection: () =>
+    request<{ ok: true; clientId: string; authenticatedAt: string }>("/api/open-finance/test", { method: "POST" }),
+  createOpenFinanceConnectToken: (opts?: { itemId?: string; webhookUrl?: string }) =>
+    request<{ accessToken: string; connectUrl: string }>("/api/open-finance/connect-token", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }),
+  registerOpenFinanceWebhook: (webhookUrl?: string) =>
+    request<{ webhookId: string; webhookUrl: string; config: OpenFinanceConfigStatus }>(
+      "/api/open-finance/webhook/register",
+      { method: "POST", body: JSON.stringify(webhookUrl ? { webhookUrl } : {}) }
+    ),
+  addOpenFinanceItem: (pluggyItemId: string) =>
+    request<{ item: OpenFinanceItem; accounts: OpenFinanceRemoteAccount[] }>("/api/open-finance/items", {
+      method: "POST",
+      body: JSON.stringify({ pluggyItemId }),
+    }),
+  removeOpenFinanceItem: (itemId: string) =>
+    request<{ ok: boolean }>(`/api/open-finance/items/${encodeURIComponent(itemId)}`, { method: "DELETE" }),
+  getOpenFinanceItemAccounts: (itemId: string) =>
+    request<{ accounts: OpenFinanceRemoteAccount[] }>(
+      `/api/open-finance/items/${encodeURIComponent(itemId)}/accounts`
+    ),
+  saveOpenFinanceMapping: (data: {
+    pluggyItemId: string;
+    pluggyAccountId: string;
+    pluggyAccountName: string;
+    pluggyAccountType: PluggyAccountType;
+    bookId: string;
+    folioAccountId: string;
+  }) =>
+    request<{ mapping: OpenFinanceMapping }>("/api/open-finance/mappings", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  deleteOpenFinanceMapping: (mappingId: string) =>
+    request<{ ok: boolean }>(`/api/open-finance/mappings/${encodeURIComponent(mappingId)}`, { method: "DELETE" }),
+  syncOpenFinance: (opts?: { itemId?: string; mappingId?: string; fromDays?: number; triggerRefresh?: boolean }) =>
+    request<OpenFinanceSyncResult>("/api/open-finance/sync", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }),
 
   exportCsvPath: (bookId: string, year?: number, month?: number) => {
     const qs = new URLSearchParams({ ...(year ? { year: String(year) } : {}), ...(month ? { month: String(month) } : {}) });

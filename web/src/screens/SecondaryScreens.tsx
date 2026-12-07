@@ -24,6 +24,7 @@ import { api, cloudTransport } from "../api/client";
 import type { HealthCheckResult } from "../api/cloudTransport";
 import { useApp } from "../context/AppContext";
 import { ConfirmDeleteModal } from "../components/Modals";
+import { OpenFinancePanel } from "../components/OpenFinancePanel";
 import { EmptyState } from "../components/States";
 
 // === LIVROS ===
@@ -551,6 +552,9 @@ export function ConfigScreen() {
           </div>
         )}
       </section>
+
+      {/* Open Finance Brasil (Meu Pluggy — ADR-0007) */}
+      <OpenFinancePanel />
 
       {/* Token MCP do Grok Bot (ADR-0001) */}
       <section className="bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4">

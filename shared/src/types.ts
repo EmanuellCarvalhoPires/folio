@@ -236,3 +236,77 @@ export interface MonthSummary extends MonthKpiTotals {
   month: number; // 1..12
   projected: MonthKpiTotals; // Efetivados + Previstos do mês
 }
+
+// === OPEN FINANCE BRASIL (MEU PLUGGY — ADR-0007) ===
+export type PluggyAccountType = "BANK" | "CREDIT";
+
+export interface OpenFinanceConfigStatus {
+  configured: boolean;
+  clientId: string | null;
+  hasClientSecret: boolean;
+  hasWebhookSecret: boolean;
+  webhookUrl: string | null;
+  pluggyWebhookId: string | null;
+  autoSyncEnabled: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
+export interface OpenFinanceItem {
+  id: string;
+  pluggyItemId: string;
+  connectorName: string;
+  connectorImageUrl: string | null;
+  status: string;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+}
+
+export interface OpenFinanceRemoteAccount {
+  pluggyAccountId: string;
+  pluggyItemId: string;
+  name: string;
+  marketingName: string | null;
+  type: PluggyAccountType;
+  subtype: string;
+  number: string | null;
+  balanceCents: number;
+  currencyCode: string;
+  creditLimitCents: number | null;
+  availableCreditLimitCents: number | null;
+  closingDay: number | null;
+  dueDay: number | null;
+}
+
+export interface OpenFinanceMapping {
+  id: string;
+  pluggyItemId: string;
+  pluggyAccountId: string;
+  pluggyAccountName: string;
+  pluggyAccountType: PluggyAccountType;
+  bookId: string;
+  bookName?: string;
+  folioAccountId: string;
+  folioAccountName?: string;
+  folioAccountType?: AccountType;
+  lastSyncedAt: string | null;
+  lastBalanceCents: number | null;
+  createdAt: string;
+}
+
+export interface OpenFinanceStatusResponse {
+  config: OpenFinanceConfigStatus;
+  items: OpenFinanceItem[];
+  mappings: OpenFinanceMapping[];
+}
+
+export interface OpenFinanceSyncResult {
+  ok: boolean;
+  syncedAccounts: number;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  errors: string[];
+  syncedAt: string;
+}

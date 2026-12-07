@@ -102,7 +102,7 @@ export function createAuth(jwtSecret: string): AuthService {
 }
 
 export interface AiEvent {
-  type: "ai_transaction_changed" | "ai_undo";
+  type: "ai_transaction_changed" | "ai_undo" | "open_finance_synced";
   userId: string;
   bookId: string;
   transactionId?: string;

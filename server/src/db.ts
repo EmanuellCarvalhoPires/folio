@@ -290,6 +290,59 @@ async function runMigrations(db: DbClient): Promise<void> {
         await tx.run("CREATE INDEX IF NOT EXISTS idx_patrimony_adj_book ON patrimony_adjustments(book_id, entity_id)");
       },
     },
+    {
+      version: 5,
+      name: "005_open_finance_pluggy",
+      up: async (tx) => {
+        await tx.run(`CREATE TABLE IF NOT EXISTS open_finance_config (
+          user_id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          client_secret_enc TEXT NOT NULL,
+          webhook_secret_enc TEXT,
+          pluggy_webhook_id TEXT,
+          webhook_url TEXT,
+          auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
+          last_sync_at TEXT,
+          last_error TEXT,
+          updated_at TEXT NOT NULL
+        )`);
+        await tx.run(`CREATE TABLE IF NOT EXISTS open_finance_items (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          pluggy_item_id TEXT UNIQUE NOT NULL,
+          connector_name TEXT NOT NULL,
+          connector_image_url TEXT,
+          status TEXT NOT NULL DEFAULT 'UPDATED',
+          last_synced_at TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL
+        )`);
+        await tx.run(`CREATE TABLE IF NOT EXISTS open_finance_mappings (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          pluggy_item_id TEXT NOT NULL,
+          pluggy_account_id TEXT UNIQUE NOT NULL,
+          pluggy_account_name TEXT NOT NULL,
+          pluggy_account_type TEXT NOT NULL,
+          book_id TEXT NOT NULL,
+          folio_account_id TEXT NOT NULL,
+          last_synced_at TEXT,
+          last_balance_cents INTEGER,
+          created_at TEXT NOT NULL
+        )`);
+        await tx.run(`CREATE TABLE IF NOT EXISTS open_finance_provision_tokens (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          token_hash TEXT UNIQUE NOT NULL,
+          expires_at TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        )`);
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_of_items_user ON open_finance_items(user_id)");
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_of_mappings_user ON open_finance_mappings(user_id)");
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_of_mappings_item ON open_finance_mappings(pluggy_item_id)");
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_of_mappings_folio_acc ON open_finance_mappings(folio_account_id)");
+      },
+    },
   ];
 
   for (const m of migrations) {
