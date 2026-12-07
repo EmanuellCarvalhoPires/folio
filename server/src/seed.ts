@@ -7,11 +7,11 @@ export function demoPasswordFromEnv(): string {
   return (process.env.DEMO_PASSWORD || "").trim();
 }
 
-export async function seedDemoIfEmpty(db: DbClient): Promise<void> {
+export async function seedDemoIfEmpty(db: DbClient, passwordOverride?: string): Promise<void> {
   const existing = await db.get<{ c: number }>("SELECT COUNT(*) as c FROM users");
   if (existing && Number(existing.c) > 0) return;
 
-  const password = demoPasswordFromEnv();
+  const password = (passwordOverride ?? demoPasswordFromEnv()).trim();
   if (!password) return;
 
   const now = "2026-12-03T12:00:00.000Z";

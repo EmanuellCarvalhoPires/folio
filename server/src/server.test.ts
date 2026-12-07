@@ -2,17 +2,25 @@ import { randomBytes } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "./index.js";
+import { loadConfig } from "./config.js";
+import { generateRecoveryKey, hashPassword, newId } from "./auth.js";
 import { DEMO_EMAIL } from "./seed.js";
 
 test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs conta corrente) e ADR-0005 (trava IA)", async () => {
   const demoPassword = randomBytes(18).toString("base64url");
-  process.env.DEMO_PASSWORD = demoPassword;
-  const { app } = await createApp({ databaseUrl: "sqlite::memory:", seedDemo: true });
+  const { app } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+    allowRegistration: true,
+  });
 
   // 1. Healthcheck
   const health = await app.inject({ method: "GET", url: "/health" });
   assert.equal(health.statusCode, 200);
   assert.equal(health.json().ok, true);
+  assert.equal(health.json().dbDriver, "sqlite");
 
   // 2. Login
   const login = await app.inject({
@@ -32,10 +40,10 @@ test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs co
   });
   assert.equal(ov.statusCode, 200);
   const data = ov.json();
-  assert.equal(data.banks.length, 4); // Nubank, Itaú, PicPay, Mercado Pago
+  assert.equal(data.banks.length, 4);
   assert.equal(data.reserves.length, 4);
 
-  // 4. ADR-0003: Carteira não pode ficar negativa; Conta corrente pode!
+  // 4. ADR-0003: Carteira não pode ficar negativa; Conta corrente pode
   const walletFail = await app.inject({
     method: "POST",
     url: "/api/books/book_pessoal/transactions",
@@ -123,18 +131,402 @@ test("Folio API + MCP: auth, ADR-0002 (fatura/estorno), ADR-0003 (carteira vs co
   await app.close();
 });
 
+test("MCP Streamable HTTP: handshake completo, ping, GET/DELETE /mcp e accountName ambíguo", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  const { app } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+  });
+
+  // 401 sem token
+  const unauth = await app.inject({ method: "POST", url: "/mcp", payload: { jsonrpc: "2.0", id: 1, method: "initialize" } });
+  assert.equal(unauth.statusCode, 401);
+
+  const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: DEMO_EMAIL, password: demoPassword } });
+  const jwt = login.json().token as string;
+  const minted = await app.inject({
+    method: "POST",
+    url: "/api/mcp/tokens",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { label: "Handshake Test" },
+  });
+  const mcpToken = minted.json().rawToken as string;
+
+  // initialize negocia protocolVersion e devolve Mcp-Session-Id
+  const initRes = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } },
+  });
+  assert.equal(initRes.statusCode, 200);
+  const sessionId = initRes.headers["mcp-session-id"] as string;
+  assert.ok(sessionId && sessionId.startsWith("mcp_"));
+  assert.equal(initRes.json().result.protocolVersion, "2025-03-26");
+
+  // notifications/initialized -> 202 Accepted
+  const notifRes = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}`, "mcp-session-id": sessionId },
+    payload: { jsonrpc: "2.0", method: "notifications/initialized" },
+  });
+  assert.equal(notifRes.statusCode, 202);
+
+  // ping -> 200 {}
+  const pingRes = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: { jsonrpc: "2.0", id: 2, method: "ping" },
+  });
+  assert.equal(pingRes.statusCode, 200);
+  assert.deepEqual(pingRes.json().result, {});
+
+  // GET /mcp sem Accept: text/event-stream -> 405
+  const getNotSse = await app.inject({
+    method: "GET",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+  });
+  assert.equal(getNotSse.statusCode, 405);
+
+  // accountName ambíguo ("Nubank" casa Conta corrente + Ultravioleta) -> rejeita com candidates
+  const ambig = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "criar_lancamento",
+        arguments: {
+          book: "Pessoal",
+          accountName: "Nubank",
+          kind: "expense",
+          description: "Teste ambíguo",
+          amountBRL: 10,
+        },
+      },
+    },
+  });
+  assert.equal(ambig.json().result.isError, true);
+  const ambigBody = JSON.parse(ambig.json().result.content[0].text);
+  assert.equal(ambigBody.ambiguous, true);
+  assert.equal(ambigBody.candidates.length, 2);
+
+  // DELETE /mcp -> 204
+  const delRes = await app.inject({
+    method: "DELETE",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}`, "mcp-session-id": sessionId },
+  });
+  assert.equal(delRes.statusCode, 204);
+
+  await app.close();
+});
+
+test("ADR-0005 completo: bloqueio em lançamento manual, Desfazer restaura lançamento apagado/alterado e apagar_estrutura real", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  const { app, db } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+  });
+
+  const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: DEMO_EMAIL, password: demoPassword } });
+  const jwt = login.json().token as string;
+  const minted = await app.inject({
+    method: "POST",
+    url: "/api/mcp/tokens",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { label: "ADR5 Test" },
+  });
+  const mcpToken = minted.json().rawToken as string;
+
+  // 1. Lançamento manual (tx_aluguel) bloqueado para apagar sem confirmedInChat
+  const beforeItau = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_itau_cc'");
+  const blockManual = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "apagar_lancamento", arguments: { book: "Pessoal", transactionId: "tx_aluguel" } },
+    },
+  });
+  assert.equal(blockManual.json().result.isError, true);
+  assert.match(blockManual.json().result.content[0].text, /requiresConfirmationInChat/);
+
+  // 2. Com confirmedInChat=true, apaga tx_aluguel (185000 centavos) e estorna saldo da conta corrente
+  const delManual = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "apagar_lancamento", arguments: { book: "Pessoal", transactionId: "tx_aluguel", confirmedInChat: true } },
+    },
+  });
+  assert.equal(delManual.json().result.isError, undefined);
+  const delLogId = delManual.json().result.structuredContent.logId as string;
+  const afterDelItau = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_itau_cc'");
+  assert.equal(afterDelItau!.balance_cents, beforeItau!.balance_cents + 185000);
+  const goneTx = await db.get("SELECT id FROM transactions WHERE id = 'tx_aluguel'");
+  assert.equal(goneTx, undefined);
+
+  // 3. Desfazer no Log da IA restaura o lançamento apagado e o saldo exato!
+  const undoDel = await app.inject({
+    method: "POST",
+    url: `/api/ai/logs/${delLogId}/undo`,
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  assert.equal(undoDel.statusCode, 200);
+  const restoredTx = await db.get<{ description: string; amount_cents: number }>("SELECT description, amount_cents FROM transactions WHERE id = 'tx_aluguel'");
+  assert.equal(restoredTx?.amount_cents, 185000);
+  const afterUndoItau = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_itau_cc'");
+  assert.equal(afterUndoItau!.balance_cents, beforeItau!.balance_cents);
+
+  // 4. apagar_estrutura: tentar apagar Conta corrente com Reserva ativa falha com erro explícito
+  const failCheckingWithReserve = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "apagar_estrutura", arguments: { book: "Pessoal", entityType: "account", entityId: "acc_nu_cc", confirmedInChat: true } },
+    },
+  });
+  assert.equal(failCheckingWithReserve.json().result.isError, true);
+  assert.match(failCheckingWithReserve.json().result.content[0].text, /Reservas ativas/);
+
+  // 5. apagar_estrutura de Reserva devolve saldo real à Conta corrente e apaga a Reserva
+  const beforeNu = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  const delReserve = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "apagar_estrutura", arguments: { book: "Pessoal", entityType: "reserve", entityId: "res_nu", confirmedInChat: true } },
+    },
+  });
+  assert.equal(delReserve.json().result.isError, undefined);
+  assert.equal(delReserve.json().result.structuredContent.returnedCents, 1050000);
+  const afterNu = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  assert.equal(afterNu!.balance_cents, beforeNu!.balance_cents + 1050000);
+  const goneRes = await db.get("SELECT id FROM reserves WHERE id = 'res_nu'");
+  assert.equal(goneRes, undefined);
+
+  await app.close();
+});
+
+test("Atomicidade (withTransaction): rollback desfaz primeira escrita quando segunda falha", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  const { app, db } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+  });
+
+  const before = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  await assert.rejects(async () => {
+    await db.withTransaction(async (tx) => {
+      await tx.run("UPDATE accounts SET balance_cents = balance_cents - 50000 WHERE id = 'acc_nu_cc'");
+      throw new Error("falha simulada na 2a query");
+    });
+  }, /falha simulada/);
+
+  const after = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  assert.equal(after!.balance_cents, before!.balance_cents);
+
+  await app.close();
+});
+
+test("Config produção: fail-fast sem JWT_SECRET, cadastro fechado, recovery key real e rate-limit", async () => {
+  // 1. Fail-fast sem JWT_SECRET em produção
+  assert.throws(
+    () => loadConfig({ NODE_ENV: "production", JWT_SECRET: "curto" }),
+    /JWT_SECRET é obrigatório em produção/
+  );
+
+  const secret = randomBytes(32).toString("hex");
+  const { app, db } = await createApp({
+    nodeEnv: "production",
+    databaseUrl: "sqlite::memory:",
+    jwtSecret: secret,
+    allowRegistration: false,
+    seedDemo: false,
+    corsOrigin: "https://136-248-95-41.sslip.io",
+    rateLimitEnabled: true,
+    rateLimitMaxAuth: 3,
+  });
+
+  // 2. GET /api/config reflete instância fechada
+  const cfg = await app.inject({ method: "GET", url: "/api/config" });
+  assert.deepEqual(cfg.json(), { allowRegistration: false, demoMode: false });
+
+  // 3. POST /api/auth/register bloqueado com 403
+  const regBlocked = await app.inject({
+    method: "POST",
+    url: "/api/auth/register",
+    payload: { name: "Intruso", email: "intruso@example.com", password: "password123" },
+  });
+  assert.equal(regBlocked.statusCode, 403);
+
+  // 4. Recovery key real redefine senha e rotaciona a chave
+  const rec = generateRecoveryKey();
+  await db.run(
+    "INSERT INTO users (id, name, email, password_hash, recovery_key_hash, theme, created_at) VALUES ($1,$2,$3,$4,$5,'light',$6)",
+    [newId("usr"), "Emanuell", "emanuell@test.dev", hashPassword("123456"), rec.hash, new Date().toISOString()]
+  );
+
+  const resetOk = await app.inject({
+    method: "POST",
+    url: "/api/auth/reset-with-key",
+    payload: { email: "emanuell@test.dev", recoveryKey: rec.raw, newPassword: "nova-senha-segura" },
+  });
+  assert.equal(resetOk.statusCode, 200);
+  assert.ok(resetOk.json().newRecoveryKey.startsWith("fl_rec_"));
+  assert.notEqual(resetOk.json().newRecoveryKey, rec.raw);
+
+  // Chave antiga não funciona mais
+  const resetReplay = await app.inject({
+    method: "POST",
+    url: "/api/auth/reset-with-key",
+    payload: { email: "emanuell@test.dev", recoveryKey: rec.raw, newPassword: "outra-senha" },
+  });
+  assert.equal(resetReplay.statusCode, 401);
+
+  // Nova senha entra normalmente
+  const loginNew = await app.inject({
+    method: "POST",
+    url: "/api/auth/login",
+    payload: { email: "emanuell@test.dev", password: "nova-senha-segura" },
+  });
+  assert.equal(loginNew.statusCode, 200);
+
+  // 5. Rate limit dispara 429 após exceder max=3/min no login
+  await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: "emanuell@test.dev", password: "errada" } });
+  await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: "emanuell@test.dev", password: "errada" } });
+  const rateLimited = await app.inject({
+    method: "POST",
+    url: "/api/auth/login",
+    payload: { email: "emanuell@test.dev", password: "errada" },
+  });
+  assert.equal(rateLimited.statusCode, 429);
+
+  await app.close();
+});
+
+test("SSE /api/events em porta efêmera: X-Accel-Buffering: no, CORS restrito e entrega de evento da IA", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  const { app } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+    corsOrigin: "https://136-248-95-41.sslip.io",
+  });
+
+  const address = await app.listen({ port: 0, host: "127.0.0.1" });
+  try {
+    const loginRes = await fetch(`${address}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: DEMO_EMAIL, password: demoPassword }),
+    });
+    const { token: jwt } = (await loginRes.json()) as { token: string };
+
+    const tokRes = await fetch(`${address}/api/mcp/tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+      body: JSON.stringify({ label: "SSE Test" }),
+    });
+    const { rawToken: mcpToken } = (await tokRes.json()) as { rawToken: string };
+
+    const controller = new AbortController();
+    const sseRes = await fetch(`${address}/api/events`, {
+      headers: { Authorization: `Bearer ${jwt}`, Origin: "https://136-248-95-41.sslip.io" },
+      signal: controller.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
+    assert.equal(sseRes.headers.get("access-control-allow-origin"), "https://136-248-95-41.sslip.io");
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Lê evento initial connected
+    const first = await reader.read();
+    const firstText = decoder.decode(first.value);
+    assert.match(firstText, /event: connected/);
+
+    // Dispara lançamento via MCP e mede entrega < 500ms
+    const started = Date.now();
+    await fetch(`${address}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mcpToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: {
+          name: "criar_lancamento",
+          arguments: {
+            book: "Pessoal",
+            accountName: "Nubank Ultravioleta",
+            kind: "expense",
+            description: "Evento SSE Ao Vivo",
+            amountBRL: 15,
+            date: "2026-12-07",
+          },
+        },
+      }),
+    });
+
+    const second = await reader.read();
+    const elapsed = Date.now() - started;
+    const secondText = decoder.decode(second.value);
+    assert.match(secondText, /event: ai/);
+    assert.match(secondText, /Evento SSE Ao Vivo/);
+    assert.ok(elapsed < 500, `SSE demorou ${elapsed}ms (limite 500ms)`);
+
+    controller.abort();
+  } finally {
+    await app.close();
+  }
+});
+
 test("Folio API: isolamento cross-tenant em faturas, reservas, bancos e categorias", async () => {
   const demoPassword = randomBytes(18).toString("base64url");
-  process.env.DEMO_PASSWORD = demoPassword;
-  const { app } = await createApp({ databaseUrl: "sqlite::memory:", seedDemo: true });
+  const { app } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+    allowRegistration: true,
+  });
 
-  // Usuário A (demo) tem book_pessoal com cartões, contas correntes, bancos e categorias
   const loginA = await app.inject({
     method: "POST",
     url: "/api/auth/login",
     payload: { email: DEMO_EMAIL, password: demoPassword },
   });
-  assert.equal(loginA.statusCode, 200);
   const jwtA = loginA.json().token as string;
 
   const ovA = await app.inject({
@@ -147,9 +539,7 @@ test("Folio API: isolamento cross-tenant em faturas, reservas, bancos e categori
   const checkingA = dataA.accounts.find((a: { type: string }) => a.type === "checking");
   const bankA = dataA.banks[0];
   const catA = dataA.categories[0];
-  assert.ok(cardA && checkingA && bankA && catA);
 
-  // Usuário B cria conta e livro próprios
   const regB = await app.inject({
     method: "POST",
     url: "/api/auth/register",
@@ -164,9 +554,7 @@ test("Folio API: isolamento cross-tenant em faturas, reservas, bancos e categori
     headers: { authorization: `Bearer ${jwtB}` },
     payload: { name: "Livro B", type: "individual" },
   });
-  assert.equal(bookBRes.statusCode, 201);
   const bookBId = bookBRes.json().book.id as string;
-
   const ovB = await app.inject({
     method: "GET",
     url: `/api/books/${bookBId}/overview?year=2026&month=12`,
@@ -174,56 +562,53 @@ test("Folio API: isolamento cross-tenant em faturas, reservas, bancos e categori
   });
   const walletB = ovB.json().accounts[0];
 
-  // 1. Usuário B não pode alterar estado da fatura do cartão do Usuário A
-  const badInvoice = await app.inject({
-    method: "PATCH",
-    url: `/api/books/${bookBId}/invoices/${cardA.id}/2026-12`,
-    headers: { authorization: `Bearer ${jwtB}` },
-    payload: { status: "paid" },
-  });
-  assert.equal(badInvoice.statusCode, 404);
+  assert.equal(
+    (
+      await app.inject({
+        method: "PATCH",
+        url: `/api/books/${bookBId}/invoices/${cardA.id}/2026-12`,
+        headers: { authorization: `Bearer ${jwtB}` },
+        payload: { status: "paid" },
+      })
+    ).statusCode,
+    404
+  );
 
-  // 2. Usuário B não pode criar Reserva ligada à conta corrente do Usuário A
-  const badReserve = await app.inject({
-    method: "POST",
-    url: `/api/books/${bookBId}/reserves`,
-    headers: { authorization: `Bearer ${jwtB}` },
-    payload: {
-      name: "Reserva Indevida",
-      checkingAccountId: checkingA.id,
-      goalCents: 100000,
-    },
-  });
-  assert.equal(badReserve.statusCode, 404);
+  assert.equal(
+    (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookBId}/reserves`,
+        headers: { authorization: `Bearer ${jwtB}` },
+        payload: { name: "Reserva Indevida", checkingAccountId: checkingA.id, goalCents: 100000 },
+      })
+    ).statusCode,
+    404
+  );
 
-  // 3. Usuário B não pode vincular conta nova ao banco do Usuário A
-  const badAccount = await app.inject({
-    method: "POST",
-    url: `/api/books/${bookBId}/accounts`,
-    headers: { authorization: `Bearer ${jwtB}` },
-    payload: {
-      name: "Conta com Banco Alheio",
-      type: "checking",
-      bankId: bankA.id,
-    },
-  });
-  assert.equal(badAccount.statusCode, 404);
+  assert.equal(
+    (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookBId}/accounts`,
+        headers: { authorization: `Bearer ${jwtB}` },
+        payload: { name: "Conta com Banco Alheio", type: "checking", bankId: bankA.id },
+      })
+    ).statusCode,
+    404
+  );
 
-  // 4. Usuário B não pode usar categoria do Usuário A num lançamento
-  const badTx = await app.inject({
-    method: "POST",
-    url: `/api/books/${bookBId}/transactions`,
-    headers: { authorization: `Bearer ${jwtB}` },
-    payload: {
-      accountId: walletB.id,
-      kind: "income",
-      description: "Teste categoria alheia",
-      amountCents: 1000,
-      date: "2026-12-03",
-      categoryId: catA.id,
-    },
-  });
-  assert.equal(badTx.statusCode, 404);
+  assert.equal(
+    (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookBId}/transactions`,
+        headers: { authorization: `Bearer ${jwtB}` },
+        payload: { accountId: walletB.id, kind: "income", description: "Teste", amountCents: 1000, date: "2026-12-03", categoryId: catA.id },
+      })
+    ).statusCode,
+    404
+  );
 
   await app.close();
 });

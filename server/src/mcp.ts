@@ -1,7 +1,10 @@
-import type { FastifyInstance } from "fastify";
+import crypto from "node:crypto";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
 import type { DbClient } from "./db.js";
-import { emitAiEvent, newId, sha256 } from "./auth.js";
-import { applyBalanceDelta, buildInvoices, mapTransaction } from "./api.js";
+import type { ServerConfig } from "./config.js";
+import { sha256 } from "./auth.js";
+import { LedgerError, type Ledger } from "./ledger.js";
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -9,6 +12,8 @@ interface JsonRpcRequest {
   method?: string;
   params?: Record<string, unknown>;
 }
+
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
 const MCP_TOOLS = [
   {
@@ -37,7 +42,7 @@ const MCP_TOOLS = [
       required: ["book", "accountName", "kind", "description", "amountBRL"],
       properties: {
         book: { type: "string" },
-        accountName: { type: "string", description: "Nome da conta ou cartão (ex.: Nubank Ultravioleta, Itaú, PicPay)." },
+        accountName: { type: "string", description: "Nome exato ou inequívoco da conta ou cartão (ex.: Nubank Ultravioleta, Itaú · Conta corrente)." },
         kind: { type: "string", enum: ["income", "expense"] },
         description: { type: "string" },
         amountBRL: { type: "number" },
@@ -49,7 +54,7 @@ const MCP_TOOLS = [
   },
   {
     name: "alterar_lancamento",
-    description: "Altera lançamento. Se já foi corrigido ou estornado pelo usuário (ADR-0005), retorna requiresConfirmationInChat: true.",
+    description: "Altera lançamento. Se foi criado manualmente pela pessoa ou já foi corrigido/estornado (ADR-0005), retorna requiresConfirmationInChat: true.",
     inputSchema: {
       type: "object",
       required: ["book", "transactionId"],
@@ -64,7 +69,7 @@ const MCP_TOOLS = [
   },
   {
     name: "apagar_lancamento",
-    description: "Apaga lançamento. Se teve correção humana, exige confirmedInChat: true (ADR-0005).",
+    description: "Apaga lançamento salvando snapshot para Desfazer. Lançamento manual ou corrigido/estornado exige confirmedInChat: true (ADR-0005).",
     inputSchema: {
       type: "object",
       required: ["book", "transactionId"],
@@ -89,7 +94,7 @@ const MCP_TOOLS = [
   },
   {
     name: "apagar_estrutura",
-    description: "Apaga livro, banco, conta ou reserva. Sempre exige confirmação explícita no chat do Grok (ADR-0005).",
+    description: "Apaga livro, banco, conta ou reserva de verdade. Sempre exige confirmação explícita no chat do Grok (ADR-0005). Apagar Reserva devolve saldo à Conta corrente.",
     inputSchema: {
       type: "object",
       required: ["book", "entityType", "entityId"],
@@ -103,53 +108,160 @@ const MCP_TOOLS = [
   },
 ];
 
-async function resolveBook(db: DbClient, userId: string, bookRef: unknown): Promise<{ id: string; name: string } | null> {
-  if (typeof bookRef !== "string" || !bookRef.trim()) return null;
-  const ref = bookRef.trim();
-  const row = await db.get<{ id: string; name: string }>(
-    "SELECT id, name FROM books WHERE user_id = $1 AND (id = $2 OR lower(name) = lower($2))",
-    [userId, ref]
-  );
-  return row ?? null;
-}
+const resumoMesSchema = z.object({
+  year: z.coerce.number().int().min(2000).max(2100).optional(),
+  month: z.coerce.number().int().min(1).max(12).optional(),
+});
 
-export async function registerMcpRoute(app: FastifyInstance, db: DbClient): Promise<void> {
-  app.post("/mcp", async (req, reply) => {
+const listarFaturasSchema = z.object({
+  cycle: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+});
+
+const criarLancamentoSchema = z.object({
+  accountName: z.string().min(1, "Informe accountName."),
+  kind: z.enum(["income", "expense"]),
+  description: z.string().min(1, "Informe description."),
+  amountBRL: z.coerce.number().positive("Informe amountBRL maior que zero."),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use formato YYYY-MM-DD em date.").optional(),
+  isPix: z.boolean().optional(),
+  categoryName: z.string().optional(),
+});
+
+const alterarLancamentoSchema = z.object({
+  transactionId: z.string().min(1, "Informe transactionId."),
+  description: z.string().min(1).optional(),
+  amountBRL: z.coerce.number().positive().optional(),
+  confirmedInChat: z.boolean().optional(),
+});
+
+const apagarLancamentoSchema = z.object({
+  transactionId: z.string().min(1, "Informe transactionId."),
+  confirmedInChat: z.boolean().optional(),
+});
+
+const apagarEstruturaSchema = z.object({
+  entityType: z.enum(["book", "bank", "account", "reserve"]),
+  entityId: z.string().min(1, "Informe entityId."),
+  confirmedInChat: z.boolean().optional(),
+});
+
+export async function registerMcpRoute(
+  app: FastifyInstance,
+  deps: { db: DbClient; ledger: Ledger; config: ServerConfig }
+): Promise<void> {
+  const { db, ledger, config } = deps;
+  const sessions = new Map<string, { userId: string; createdAt: number }>();
+
+  const mcpRateLimit = config.rateLimitEnabled
+    ? { config: { rateLimit: { max: config.rateLimitMaxMcp, timeWindow: "1 minute" } } }
+    : {};
+
+  async function authenticateMcp(req: FastifyRequest, reply: FastifyReply): Promise<{ userId: string } | null> {
     const auth = req.headers.authorization || "";
     const rawToken = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     if (!rawToken) {
-      return reply.code(401).send({ error: "Token MCP ausente. Envie Authorization: Bearer <token>." });
+      reply.code(401).send({ error: "Token MCP ausente. Envie Authorization: Bearer <token>." });
+      return null;
     }
     const tokenRow = await db.get<{ id: string; user_id: string }>(
       "SELECT id, user_id FROM mcp_tokens WHERE token_hash = $1",
       [sha256(rawToken)]
     );
     if (!tokenRow) {
-      return reply.code(401).send({ error: "Token MCP inválido ou revogado." });
+      reply.code(401).send({ error: "Token MCP inválido ou revogado." });
+      return null;
     }
     await db.run("UPDATE mcp_tokens SET last_used_at = $1 WHERE id = $2", [new Date().toISOString(), tokenRow.id]);
-    const userId = tokenRow.user_id;
+    return { userId: tokenRow.user_id };
+  }
+
+  // Streamable HTTP: GET /mcp (SSE opcional se Accept: text/event-stream, senão 405)
+  app.get("/mcp", mcpRateLimit, async (req, reply) => {
+    const authUser = await authenticateMcp(req, reply);
+    if (!authUser) return;
+
+    const accept = String(req.headers.accept || "");
+    if (!accept.includes("text/event-stream")) {
+      reply.header("Allow", "POST, GET, DELETE");
+      return reply.code(405).send({ error: "Use POST /mcp com JSON-RPC 2.0 ou GET /mcp com Accept: text/event-stream." });
+    }
+
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    reply.raw.flushHeaders?.();
+    reply.raw.write(`: folio-mcp stream ready\n\n`);
+    const keepAlive = setInterval(() => {
+      if (!reply.raw.writableEnded) reply.raw.write(`: ping\n\n`);
+    }, 25000);
+    req.raw.on("close", () => clearInterval(keepAlive));
+    req.raw.on("error", () => clearInterval(keepAlive));
+  });
+
+  // Streamable HTTP: DELETE /mcp encerra sessão
+  app.delete("/mcp", mcpRateLimit, async (req, reply) => {
+    const authUser = await authenticateMcp(req, reply);
+    if (!authUser) return;
+    const sessionId = String(req.headers["mcp-session-id"] || "");
+    if (sessionId) {
+      sessions.delete(sessionId);
+    }
+    return reply.code(204).send();
+  });
+
+  // Streamable HTTP: POST /mcp (JSON-RPC 2.0)
+  app.post("/mcp", mcpRateLimit, async (req, reply) => {
+    const authUser = await authenticateMcp(req, reply);
+    if (!authUser) return;
+    const { userId } = authUser;
 
     const rpc = (req.body || {}) as JsonRpcRequest;
     const id = rpc.id ?? null;
+    const method = rpc.method;
 
-    if (rpc.method === "initialize") {
+    if (!method || typeof method !== "string") {
+      return reply.code(400).send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32600, message: "Requisição JSON-RPC inválida." },
+      });
+    }
+
+    // Notificações JSON-RPC (ex.: notifications/initialized, notifications/cancelled) -> 202 Accepted sem corpo
+    if (method.startsWith("notifications/") || (rpc.id === undefined && method === "initialized")) {
+      return reply.code(202).send();
+    }
+
+    if (method === "ping") {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+
+    if (method === "initialize") {
+      const requestedVersion = String(rpc.params?.protocolVersion || "");
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion) ? requestedVersion : "2025-03-26";
+      const sessionId = `mcp_${crypto.randomBytes(16).toString("hex")}`;
+      sessions.set(sessionId, { userId, createdAt: Date.now() });
+      reply.header("Mcp-Session-Id", sessionId);
       return {
         jsonrpc: "2.0",
         id,
         result: {
-          protocolVersion: "2024-11-05",
+          protocolVersion,
           serverInfo: { name: "folio-mcp", version: "2.0.0" },
-          capabilities: { tools: {} },
+          capabilities: { tools: { listChanged: false } },
         },
       };
     }
 
-    if (rpc.method === "tools/list") {
+    if (method === "tools/list") {
       return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
     }
 
-    if (rpc.method === "tools/call") {
+    if (method === "tools/call") {
       const toolName = String(rpc.params?.name || "");
       const args = (rpc.params?.arguments || {}) as Record<string, unknown>;
 
@@ -164,143 +276,134 @@ export async function registerMcpRoute(app: FastifyInstance, db: DbClient): Prom
         result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: message, ...extra }) }] },
       });
 
-      if (toolName === "listar_livros") {
-        const books = await db.query("SELECT id, name, type, color FROM books WHERE user_id = $1", [userId]);
-        return ok({ books });
-      }
-
-      // ADR-0005: Toda chamada operacional informa o livro. Sem livro, a chamada falha.
-      const book = await resolveBook(db, userId, args.book ?? args.bookId);
-      if (!book) {
-        return fail("Livro obrigatório ausente ou não encontrado. Informe `book` (ID ou nome do livro).");
-      }
-
-      if (toolName === "resumo_mes") {
-        const year = Number(args.year || 2026);
-        const month = Number(args.month || 12);
-        const prefix = `${year}-${String(month).padStart(2, "0")}`;
-        const txs = (await db.query<Record<string, unknown>>(
-          "SELECT * FROM transactions WHERE book_id = $1 AND date LIKE $2 ORDER BY date DESC",
-          [book.id, `${prefix}%`]
-        )).map(mapTransaction);
-        const incomeCents = txs.filter((t) => t.kind === "income").reduce((s, t) => s + t.amountCents, 0);
-        const expenseCents = txs.filter((t) => t.kind === "expense" && !t.refunded).reduce((s, t) => s + t.amountCents, 0);
-        const accounts = await db.query("SELECT id, name, type, balance_cents FROM accounts WHERE book_id = $1", [book.id]);
-        return ok({ book, year, month, incomeCents, expenseCents, netCents: incomeCents - expenseCents, accounts, transactions: txs });
-      }
-
-      if (toolName === "listar_faturas") {
-        const cycle = String(args.cycle || "2026-12");
-        const invoices = await buildInvoices(db, book.id, cycle);
-        return ok({ book, cycle, invoices });
-      }
-
-      if (toolName === "criar_lancamento") {
-        const accName = String(args.accountName || "");
-        const acc = await db.get<Record<string, unknown>>(
-          "SELECT * FROM accounts WHERE book_id = $1 AND lower(name) LIKE lower($2) LIMIT 1",
-          [book.id, `%${accName}%`]
-        );
-        if (!acc) return fail(`Conta ou cartão '${accName}' não encontrado no livro ${book.name}.`);
-        const amountCents = Math.round(Number(args.amountBRL || 0) * 100);
-        if (amountCents <= 0) return fail("Informe amountBRL maior que zero.");
-        const kind = args.kind === "income" ? "income" : "expense";
-        const desc = String(args.description || "Lançamento via Grok Bot");
-        const date = String(args.date || new Date().toISOString().slice(0, 10));
-        const now = new Date().toISOString();
-
-        let categoryId: string | null = null;
-        if (typeof args.categoryName === "string" && args.categoryName.trim()) {
-          const cat = await db.get<{ id: string }>(
-            "SELECT id FROM categories WHERE book_id = $1 AND lower(name) LIKE lower($2) LIMIT 1",
-            [book.id, `%${args.categoryName.trim()}%`]
-          );
-          categoryId = cat?.id ?? null;
+      try {
+        if (toolName === "listar_livros") {
+          const books = await ledger.listBooks(userId);
+          return ok({ books: books.map(({ id: bid, name, type, color, totalBalanceCents, bankCount }) => ({ id: bid, name, type, color, totalBalanceCents, bankCount })) });
         }
 
-        try {
-          await applyBalanceDelta(db, String(acc.id), kind === "income" ? amountCents : -amountCents);
-        } catch (err) {
-          return fail((err as Error).message);
+        // ADR-0005: Toda chamada operacional informa o livro. Sem livro, a chamada falha.
+        const book = await ledger.resolveBook(userId, args.book ?? args.bookId);
+        if (!book) {
+          return fail("Livro obrigatório ausente ou não encontrado. Informe `book` (ID ou nome do livro).");
         }
 
-        const txId = newId("tx");
-        await db.run(
-          `INSERT INTO transactions (id, book_id, account_id, kind, description, amount_cents, date, category_id, is_pix, ai_created, ai_modified_at, user_corrected, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,0,$10)`,
-          [txId, book.id, String(acc.id), kind, desc, amountCents, date, categoryId, args.isPix ? 1 : 0, now]
-        );
-
-        const logId = newId("ailog");
-        const summary = `Criou lançamento '${desc}' (${kind === "income" ? "+" : "-"} R$ ${(amountCents / 100).toFixed(2).replace(".", ",")}) em ${acc.name}`;
-        await db.run(
-          `INSERT INTO ai_logs (id, user_id, book_id, book_name, tool_name, summary, entity_type, entity_id, snapshot_json, undone, created_at)
-           VALUES ($1,$2,$3,$4,'criar_lancamento',$5,'transaction',$6,$7,0,$8)`,
-          [logId, userId, book.id, book.name, summary, txId, JSON.stringify({ action: "delete_transaction", transactionId: txId }), now]
-        );
-
-        emitAiEvent({ type: "ai_transaction_changed", userId, bookId: book.id, transactionId: txId, monthKey: date.slice(0, 7), summary, at: now });
-        return ok({ ok: true, transactionId: txId, logId, summary });
-      }
-
-      if (toolName === "alterar_lancamento" || toolName === "apagar_lancamento") {
-        const txId = String(args.transactionId || "");
-        const row = await db.get<Record<string, unknown>>("SELECT * FROM transactions WHERE id = $1 AND book_id = $2", [txId, book.id]);
-        if (!row) return fail("Lançamento não encontrado neste livro.");
-        const tx = mapTransaction(row);
-
-        // ADR-0005: após correção humana (ou estorno), pede sim no chat do Grok
-        if ((tx.userCorrected || tx.refunded) && !args.confirmedInChat) {
-          return fail("Este lançamento já foi corrigido ou estornado pela pessoa. Peça confirmação explícita ('sim') no chat do Grok antes de prosseguir.", {
-            requiresConfirmationInChat: true,
-            transactionId: txId,
+        if (toolName === "resumo_mes") {
+          const parsed = resumoMesSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const now = new Date();
+          const year = parsed.data.year ?? now.getUTCFullYear();
+          const month = parsed.data.month ?? now.getUTCMonth() + 1;
+          const ov = await ledger.getOverview(userId, book.id, year, month);
+          return ok({
+            book: { id: ov.book.id, name: ov.book.name },
+            year,
+            month,
+            incomeCents: ov.summary.incomeCents,
+            expenseCents: ov.summary.expenseCents,
+            netCents: ov.summary.netCents,
+            accounts: ov.accounts.map((a) => ({ id: a.id, name: a.name, type: a.type, balanceCents: a.balanceCents })),
+            reserves: ov.reserves.map((r) => ({ id: r.id, name: r.name, balanceCents: r.balanceCents })),
+            transactions: ov.transactions,
           });
         }
 
-        const now = new Date().toISOString();
+        if (toolName === "listar_faturas") {
+          const parsed = listarFaturasSchema.safeParse(args);
+          if (!parsed.success) return fail("Informe `cycle` no formato YYYY-MM.");
+          const cycle = parsed.data.cycle ?? new Date().toISOString().slice(0, 7);
+          const invoices = await ledger.getInvoices(userId, book.id, cycle);
+          return ok({ book: { id: book.id, name: book.name }, cycle, invoices });
+        }
+
+        if (toolName === "criar_lancamento") {
+          const parsed = criarLancamentoSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const acc = await ledger.resolveAccountByName(book.id, parsed.data.accountName);
+          const categoryId = await ledger.resolveCategoryByName(book.id, parsed.data.categoryName);
+          const amountCents = Math.round(parsed.data.amountBRL * 100);
+          const date = parsed.data.date || new Date().toISOString().slice(0, 10);
+
+          const created = await ledger.createTransaction(
+            userId,
+            book.id,
+            {
+              accountId: acc.id,
+              kind: parsed.data.kind,
+              description: parsed.data.description,
+              amountCents,
+              date,
+              categoryId,
+              isPix: parsed.data.isPix,
+            },
+            { kind: "ai", toolName: "criar_lancamento" }
+          );
+          return ok({
+            ok: true,
+            transactionId: created.transaction.id,
+            logId: created.logId,
+            summary: created.summary,
+          });
+        }
+
+        if (toolName === "alterar_lancamento") {
+          const parsed = alterarLancamentoSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const updated = await ledger.updateTransaction(
+            userId,
+            book.id,
+            parsed.data.transactionId,
+            {
+              description: parsed.data.description,
+              amountCents: parsed.data.amountBRL !== undefined ? Math.round(parsed.data.amountBRL * 100) : undefined,
+            },
+            { kind: "ai", confirmedInChat: Boolean(parsed.data.confirmedInChat), toolName: "alterar_lancamento" }
+          );
+          return ok({
+            ok: true,
+            transactionId: updated.transaction.id,
+            logId: updated.logId,
+            summary: updated.summary,
+          });
+        }
+
         if (toolName === "apagar_lancamento") {
-          if (tx.kind === "income") await applyBalanceDelta(db, tx.accountId, -tx.amountCents);
-          if (tx.kind === "expense") await applyBalanceDelta(db, tx.accountId, tx.amountCents);
-          await db.run("DELETE FROM transactions WHERE id = $1", [txId]);
-          const summary = `Apagou lançamento '${tx.description}' no livro ${book.name}`;
-          await db.run(
-            `INSERT INTO ai_logs (id, user_id, book_id, book_name, tool_name, summary, entity_type, entity_id, undone, created_at)
-             VALUES ($1,$2,$3,$4,'apagar_lancamento',$5,'transaction',$6,0,$7)`,
-            [newId("ailog"), userId, book.id, book.name, summary, txId, now]
-          );
-          emitAiEvent({ type: "ai_transaction_changed", userId, bookId: book.id, transactionId: txId, monthKey: tx.date.slice(0, 7), summary, at: now });
-          return ok({ ok: true, summary });
-        }
-
-        const nextDesc = typeof args.description === "string" && args.description.trim() ? args.description.trim() : tx.description;
-        const nextCents = typeof args.amountBRL === "number" && args.amountBRL > 0 ? Math.round(args.amountBRL * 100) : tx.amountCents;
-        if (nextCents !== tx.amountCents && tx.kind !== "transfer") {
-          const diff = nextCents - tx.amountCents;
-          await applyBalanceDelta(db, tx.accountId, tx.kind === "income" ? diff : -diff);
-        }
-        await db.run("UPDATE transactions SET description=$1, amount_cents=$2, ai_modified_at=$3 WHERE id=$4", [nextDesc, nextCents, now, txId]);
-        const summary = `Alterou lançamento '${nextDesc}' para R$ ${(nextCents / 100).toFixed(2).replace(".", ",")}`;
-        await db.run(
-          `INSERT INTO ai_logs (id, user_id, book_id, book_name, tool_name, summary, entity_type, entity_id, undone, created_at)
-           VALUES ($1,$2,$3,$4,'alterar_lancamento',$5,'transaction',$6,0,$7)`,
-          [newId("ailog"), userId, book.id, book.name, summary, txId, now]
-        );
-        emitAiEvent({ type: "ai_transaction_changed", userId, bookId: book.id, transactionId: txId, monthKey: tx.date.slice(0, 7), summary, at: now });
-        return ok({ ok: true, transactionId: txId, summary });
-      }
-
-      if (toolName === "apagar_estrutura") {
-        if (!args.confirmedInChat) {
-          return fail("Apagar livro, banco, conta ou reserva exige confirmação explícita ('sim') no chat do Grok (ADR-0005).", {
-            requiresConfirmationInChat: true,
+          const parsed = apagarLancamentoSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const deleted = await ledger.deleteTransaction(userId, book.id, parsed.data.transactionId, {
+            kind: "ai",
+            confirmedInChat: Boolean(parsed.data.confirmedInChat),
+            toolName: "apagar_lancamento",
           });
+          return ok({ ok: true, logId: deleted.logId, summary: deleted.summary });
         }
-        return ok({ ok: true, note: "Estrutura autorizada no chat do Grok." });
-      }
 
-      return fail(`Tool MCP desconhecida: ${toolName}`);
+        if (toolName === "apagar_estrutura") {
+          const parsed = apagarEstruturaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const deleted = await ledger.deleteStructureFromAi(
+            userId,
+            book.id,
+            parsed.data.entityType,
+            parsed.data.entityId,
+            Boolean(parsed.data.confirmedInChat)
+          );
+          return ok({ ok: true, summary: deleted.summary, returnedCents: deleted.returnedCents });
+        }
+
+        return fail(`Tool MCP desconhecida: ${toolName}`);
+      } catch (err) {
+        if (err instanceof LedgerError) {
+          return fail(err.message, err.extra);
+        }
+        return fail((err as Error).message || "Erro interno na chamada MCP.");
+      }
     }
 
-    return reply.code(400).send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Método MCP não suportado." } });
+    return reply.code(400).send({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Método MCP não suportado: ${method}` },
+    });
   });
 }

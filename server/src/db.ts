@@ -1,16 +1,23 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 
-export interface DbClient {
+export interface DbExecutor {
   driver: "postgres" | "sqlite";
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
   run(sql: string, params?: unknown[]): Promise<void>;
+}
+
+export interface DbClient extends DbExecutor {
+  withTransaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
-function prepareSqlite(sql: string, params: unknown[]): { sql: string; values: (string | number | null | Uint8Array)[] } {
+function prepareSqlite(
+  sql: string,
+  params: unknown[]
+): { sql: string; values: (string | number | null | Uint8Array)[] } {
   const values: (string | number | null | Uint8Array)[] = [];
   const converted = sql.replace(/\$(\d+)/g, (_match, numStr) => {
     const idx = Number(numStr) - 1;
@@ -27,12 +34,13 @@ function normalizeParam(v: unknown): string | number | null | Uint8Array {
   return JSON.stringify(v);
 }
 
-const SCHEMA_STATEMENTS = [
+const INITIAL_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     email TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
+    recovery_key_hash TEXT,
     theme TEXT NOT NULL DEFAULT 'light',
     created_at TEXT NOT NULL
   )`,
@@ -104,6 +112,8 @@ const SCHEMA_STATEMENTS = [
     ai_created INTEGER NOT NULL DEFAULT 0,
     ai_modified_at TEXT,
     user_corrected INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'manual',
+    external_id TEXT,
     created_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS invoice_states (
@@ -147,40 +157,155 @@ const SCHEMA_STATEMENTS = [
     last4 TEXT NOT NULL,
     created_at TEXT NOT NULL,
     last_used_at TEXT
-  )`
+  )`,
+  `CREATE TABLE IF NOT EXISTS investments (
+    id TEXT PRIMARY KEY,
+    book_id TEXT NOT NULL,
+    bank_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'cdb',
+    applied_cents INTEGER NOT NULL DEFAULT 0,
+    current_cents INTEGER NOT NULL DEFAULT 0,
+    yield_info TEXT,
+    created_at TEXT NOT NULL
+  )`,
 ];
+
+const INDEX_STATEMENTS = [
+  "CREATE INDEX IF NOT EXISTS idx_transactions_book_date ON transactions(book_id, date)",
+  "CREATE INDEX IF NOT EXISTS idx_transactions_book_ext ON transactions(book_id, external_id)",
+  "CREATE INDEX IF NOT EXISTS idx_accounts_book ON accounts(book_id)",
+  "CREATE INDEX IF NOT EXISTS idx_reserves_book ON reserves(book_id)",
+  "CREATE INDEX IF NOT EXISTS idx_investments_book ON investments(book_id)",
+  "CREATE INDEX IF NOT EXISTS idx_ai_logs_user_created ON ai_logs(user_id, created_at)",
+];
+
+async function hasColumn(db: DbExecutor, table: string, column: string): Promise<boolean> {
+  if (db.driver === "sqlite") {
+    const cols = await db.query<{ name: string }>(`PRAGMA table_info(${table})`);
+    return cols.some((c) => c.name === column);
+  }
+  const row = await db.get<{ column_name: string }>(
+    `SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`,
+    [table, column]
+  );
+  return Boolean(row);
+}
+
+async function runMigrations(db: DbClient): Promise<void> {
+  await db.run(
+    `CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    )`
+  );
+
+  const appliedRows = await db.query<{ version: number }>("SELECT version FROM schema_migrations");
+  const applied = new Set(appliedRows.map((r) => Number(r.version)));
+
+  const migrations: { version: number; name: string; up: (tx: DbExecutor) => Promise<void> }[] = [
+    {
+      version: 1,
+      name: "001_initial_schema",
+      up: async (tx) => {
+        for (const stmt of INITIAL_SCHEMA_STATEMENTS) {
+          await tx.run(stmt);
+        }
+      },
+    },
+    {
+      version: 2,
+      name: "002_source_external_id_and_recovery_key",
+      up: async (tx) => {
+        if (!(await hasColumn(tx, "transactions", "source"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'");
+        }
+        if (!(await hasColumn(tx, "transactions", "external_id"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN external_id TEXT");
+        }
+        if (!(await hasColumn(tx, "users", "recovery_key_hash"))) {
+          await tx.run("ALTER TABLE users ADD COLUMN recovery_key_hash TEXT");
+        }
+        await tx.run("UPDATE transactions SET source = 'ai' WHERE ai_created = 1 AND source = 'manual'");
+      },
+    },
+    {
+      version: 3,
+      name: "003_performance_indexes",
+      up: async (tx) => {
+        for (const stmt of INDEX_STATEMENTS) {
+          await tx.run(stmt);
+        }
+      },
+    },
+  ];
+
+  for (const m of migrations) {
+    if (applied.has(m.version)) continue;
+    await db.withTransaction(async (tx) => {
+      await m.up(tx);
+      await tx.run("INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)", [
+        m.version,
+        m.name,
+        new Date().toISOString(),
+      ]);
+    });
+  }
+}
 
 export async function createDb(databaseUrl?: string): Promise<DbClient> {
   const url = (databaseUrl ?? process.env.DATABASE_URL ?? "").trim();
 
   if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
-    const localPg = url.includes("localhost") || url.includes("127.0.0.1") || url.includes("@postgres:") || /[?&]sslmode=disable(?:&|$)/i.test(url);
+    const localPg =
+      url.includes("localhost") ||
+      url.includes("127.0.0.1") ||
+      url.includes("@postgres:") ||
+      /[?&]sslmode=disable(?:&|$)/i.test(url);
     const pool = new Pool({
       connectionString: url,
       ...(localPg ? { ssl: false } : {}),
     });
 
-    for (const stmt of SCHEMA_STATEMENTS) {
-      await pool.query(stmt);
-    }
-
-    return {
+    const wrapClient = (c: Pool | PoolClient): DbExecutor => ({
       driver: "postgres",
       async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
-        const res = await pool.query(sql, params);
+        const res = await c.query(sql, params);
         return res.rows as T[];
       },
       async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
-        const res = await pool.query(sql, params);
+        const res = await c.query(sql, params);
         return res.rows[0] as T | undefined;
       },
       async run(sql: string, params: unknown[] = []): Promise<void> {
-        await pool.query(sql, params);
+        await c.query(sql, params);
+      },
+    });
+
+    const db: DbClient = {
+      ...wrapClient(pool),
+      async withTransaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const result = await fn(wrapClient(client));
+          await client.query("COMMIT");
+          return result;
+        } catch (err) {
+          await client.query("ROLLBACK");
+          throw err;
+        } finally {
+          client.release();
+        }
       },
       async close(): Promise<void> {
         await pool.end();
       },
     };
+
+    await runMigrations(db);
+    return db;
   }
 
   const sqlitePath = url.startsWith("sqlite:")
@@ -194,32 +319,59 @@ export async function createDb(databaseUrl?: string): Promise<DbClient> {
   const { DatabaseSync } = await import("node:sqlite");
   const sqlite = new DatabaseSync(sqlitePath);
   sqlite.exec("PRAGMA journal_mode = WAL;");
+  sqlite.exec("PRAGMA busy_timeout = 5000;");
+  sqlite.exec("PRAGMA synchronous = NORMAL;");
   sqlite.exec("PRAGMA foreign_keys = OFF;");
-  for (const stmt of SCHEMA_STATEMENTS) {
-    sqlite.exec(stmt);
-  }
 
-  return {
+  const sqliteExec: DbExecutor = {
     driver: "sqlite",
     async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
       const p = prepareSqlite(sql, params);
       const stmt = sqlite.prepare(p.sql);
-      const rows = stmt.all(...p.values);
-      return rows as T[];
+      return stmt.all(...p.values) as T[];
     },
     async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
       const p = prepareSqlite(sql, params);
       const stmt = sqlite.prepare(p.sql);
-      const row = stmt.get(...p.values);
-      return row as T | undefined;
+      return stmt.get(...p.values) as T | undefined;
     },
     async run(sql: string, params: unknown[] = []): Promise<void> {
       const p = prepareSqlite(sql, params);
       const stmt = sqlite.prepare(p.sql);
       stmt.run(...p.values);
     },
+  };
+
+  // Mutex simples para serializar transações async na única conexão SQLite
+  let txChain: Promise<unknown> = Promise.resolve();
+
+  const db: DbClient = {
+    ...sqliteExec,
+    async withTransaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+      const run = async (): Promise<T> => {
+        sqlite.exec("BEGIN IMMEDIATE;");
+        try {
+          const result = await fn(sqliteExec);
+          sqlite.exec("COMMIT;");
+          return result;
+        } catch (err) {
+          try {
+            sqlite.exec("ROLLBACK;");
+          } catch {
+            /* ignore rollback error if already aborted */
+          }
+          throw err;
+        }
+      };
+      const next = txChain.then(run, run);
+      txChain = next.catch(() => undefined);
+      return next;
+    },
     async close(): Promise<void> {
       sqlite.close();
     },
   };
+
+  await runMigrations(db);
+  return db;
 }

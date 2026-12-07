@@ -56,6 +56,22 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* Barra de título customizada (Tauri): reserva 32px no topo e ajusta alturas de tela cheia */
+.has-titlebar body {
+  padding-top: 32px;
+}
+.has-titlebar .min-h-screen {
+  min-height: calc(100vh - 32px);
+}
+.has-titlebar .min-h-dvh {
+  min-height: calc(100dvh - 32px);
+}
+.has-titlebar aside.sticky {
+  top: 32px;
+  height: calc(100vh - 32px);
+  min-height: calc(100vh - 32px);
+}
+
 /* Botões táteis (regra 2:1 padding + microinteração 100ms) */
 .folio-btn {
   display: inline-flex;

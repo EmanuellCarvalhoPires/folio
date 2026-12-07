@@ -1,0 +1,17 @@
+{$FOLIO_DOMAIN:136-248-95-41.sslip.io} {
+  encode zstd gzip
+
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    Referrer-Policy "same-origin"
+  }
+
+  # SSE e MCP Streamable HTTP sem buffering
+  @streaming path /api/events /mcp
+  reverse_proxy @streaming folio:3001 {
+    flush_interval -1
+  }
+
+  reverse_proxy folio:3001
+}

@@ -4,12 +4,19 @@
   "version": "2.0.0",
   "identifier": "app.folio.desktop",
   "build": {
-    "beforeDevCommand": "npm --workspace=web run dev",
+    "beforeDevCommand": {
+      "script": "npm --workspace=web run dev",
+      "cwd": "../.."
+    },
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm --workspace=shared run build && npm --workspace=web run build",
+    "beforeBuildCommand": {
+      "script": "npm --workspace=shared run build && npm --workspace=web run build",
+      "cwd": "../.."
+    },
     "frontendDist": "../../web/dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "Folio — Finanças Pessoais",
@@ -17,12 +24,19 @@
         "height": 900,
         "minWidth": 1024,
         "minHeight": 700,
-        "resizable": true
+        "resizable": true,
+        "decorations": false
       }
     ]
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"]
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
   }
 }

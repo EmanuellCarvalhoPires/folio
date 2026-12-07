@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
+import { ArrowLeft, ArrowRight, ChevronRight } from "lucide-react";
 import type { Transaction } from "@folio/shared";
-import { AppProvider, useApp } from "./context/AppContext";
+import { AppProvider, useApp, type RouteId } from "./context/AppContext";
 import { Sidebar } from "./components/Sidebar";
 import { ExportModal, TransactionDetailModal, TransactionModal } from "./components/Modals";
 import { OfflineBanner, ToastBar } from "./components/States";
 import { AuthScreen } from "./screens/AuthScreen";
+import { BancoDetailScreen } from "./screens/BancoDetailScreen";
 import { MesScreen } from "./screens/MesScreen";
 import { ContasBancosScreen } from "./screens/ContasBancosScreen";
-import { FaturasScreen } from "./screens/FaturasScreen";
 import { ReservasScreen } from "./screens/ReservasScreen";
 import { CategoriasScreen, ConfigScreen, LivrosScreen, LogIaScreen } from "./screens/SecondaryScreens";
 import { AndroidShell } from "./screens/AndroidShell";
@@ -23,8 +24,36 @@ function useIsMobile() {
   return mobile;
 }
 
+const ROUTE_LABELS: Record<RouteId, string> = {
+  mes: "Visão Consolidada",
+  contas: "Bancos",
+  banco: "Banco",
+  reservas: "Reservas",
+  categorias: "Categorias",
+  "log-ia": "Log da IA",
+  configuracoes: "Configurações",
+  livros: "Livros",
+};
+
 function FolioAppInner() {
-  const { user, authLoading, offline, route, books, activeBookId, overview, refresh, toast, dismissToast } = useApp();
+  const {
+    user,
+    authLoading,
+    offline,
+    route,
+    setRoute,
+    activeBankId,
+    canGoBack,
+    canGoForward,
+    goBack,
+    goForward,
+    books,
+    activeBookId,
+    overview,
+    refresh,
+    toast,
+    dismissToast,
+  } = useApp();
   const isMobile = useIsMobile();
 
   const [txModalMode, setTxModalMode] = useState<"expense" | "income" | "transfer" | null>(null);
@@ -57,20 +86,72 @@ function FolioAppInner() {
         <div className="min-h-screen bg-folio-bg flex">
           <Sidebar onOpenExport={() => setShowExport(true)} />
           <main className="flex-1 min-w-0 p-6 xl:p-8 max-w-[1320px] mx-auto space-y-5">
+            {/* Barra de histórico de navegação (Voltar / Avançar + Breadcrumb + suporte ao botão lateral do mouse) */}
+            <div className="flex items-center justify-between gap-3 pb-2 border-b border-folio-line/70">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={goBack}
+                  disabled={!canGoBack}
+                  title="Voltar para a tela anterior (Botão lateral do mouse ou Alt+←)"
+                  aria-label="Voltar para a tela anterior"
+                  className="h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-semibold bg-folio-surface border border-folio-line text-folio-text-sec hover:bg-folio-subtle hover:text-folio-text disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Voltar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={goForward}
+                  disabled={!canGoForward}
+                  title="Avançar (Botão lateral do mouse ou Alt+→)"
+                  aria-label="Avançar"
+                  className="h-8 w-8 rounded-lg inline-flex items-center justify-center bg-folio-surface border border-folio-line text-folio-text-sec hover:bg-folio-subtle hover:text-folio-text disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+
+                <nav className="flex items-center gap-1.5 text-xs text-folio-muted pl-2" aria-label="Caminho atual">
+                  {route === "banco" ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setRoute("contas")}
+                        className="hover:text-folio-text font-medium cursor-pointer"
+                      >
+                        Bancos
+                      </button>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                      <span className="font-bold text-folio-text">
+                        {activeBankId ? activeBankMap.get(activeBankId)?.name || "Banco" : "Banco"}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="font-semibold text-folio-text-sec">{ROUTE_LABELS[route]}</span>
+                  )}
+                </nav>
+              </div>
+            </div>
+
             {offline && <OfflineBanner onRetry={refresh} />}
 
             {books.length === 0 ? (
               <LivrosScreen />
+            ) : route === "banco" && activeBankId ? (
+              <BancoDetailScreen
+                bankId={activeBankId}
+                onNewTransaction={() => { setEditingTx(null); setTxModalMode("expense"); }}
+                onSelectTransaction={(tx) => setDetailTx(tx)}
+              />
             ) : route === "mes" ? (
               <MesScreen
                 onNewTransaction={() => { setEditingTx(null); setTxModalMode("expense"); }}
                 onNewTransfer={() => { setEditingTx(null); setTxModalMode("transfer"); }}
                 onSelectTransaction={(tx) => setDetailTx(tx)}
+                onEditTransaction={(tx) => { setDetailTx(null); setEditingTx(tx); }}
               />
             ) : route === "contas" ? (
               <ContasBancosScreen />
-            ) : route === "faturas" ? (
-              <FaturasScreen onNewExpense={() => { setEditingTx(null); setTxModalMode("expense"); }} />
             ) : route === "reservas" ? (
               <ReservasScreen />
             ) : route === "categorias" ? (

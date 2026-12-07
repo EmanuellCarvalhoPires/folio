@@ -4,6 +4,7 @@ import type {
   Bank,
   Book,
   Category,
+  Investment,
   InvoiceCycle,
   InvoiceStatus,
   McpTokenInfo,
@@ -13,38 +14,19 @@ import type {
   Transaction,
   User,
 } from "@folio/shared";
+import { cloudTransport } from "./cloudTransport";
 
-const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+export { cloudTransport };
 
 export function getStoredToken(): string | null {
-  return localStorage.getItem("folio_token");
+  return cloudTransport.getStoredToken();
 }
 
 export function setStoredToken(token: string | null): void {
-  if (token) localStorage.setItem("folio_token", token);
-  else localStorage.removeItem("folio_token");
+  cloudTransport.setStoredToken(token);
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = getStoredToken();
-  const headers: Record<string, string> = {
-    ...(init.body ? { "Content-Type": "application/json" } : {}),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...((init.headers as Record<string, string>) || {}),
-  };
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
-  if (!res.ok) {
-    let msg = `Erro ${res.status}`;
-    try {
-      const data = await res.json();
-      if (data?.error) msg = data.error;
-    } catch {
-      /* ignore */
-    }
-    throw new Error(msg);
-  }
-  return res.json() as Promise<T>;
-}
+const request = cloudTransport.request;
 
 export interface BookWithStats extends Book {
   totalBalanceCents: number;
@@ -58,18 +40,34 @@ export interface OverviewResponse {
   categories: Category[];
   tags: Tag[];
   reserves: Reserve[];
+  investments: Investment[];
   transactions: Transaction[];
   invoices: InvoiceCycle[];
   summary: MonthSummary;
 }
 
+export interface ServerPublicConfig {
+  allowRegistration: boolean;
+  demoMode: boolean;
+}
+
 export const api = {
+  getServerConfig: () => request<ServerPublicConfig>("/api/config"),
+
   login: (email: string, password: string) =>
     request<{ token: string; user: User }>("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
   register: (name: string, email: string, password: string) =>
-    request<{ token: string; user: User }>("/api/auth/register", { method: "POST", body: JSON.stringify({ name, email, password }) }),
-  recover: (email: string) =>
-    request<{ ok: boolean; message: string }>("/api/auth/recover", { method: "POST", body: JSON.stringify({ email }) }),
+    request<{ token: string; user: User; recoveryKey?: string }>("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ name, email, password }),
+    }),
+  resetPasswordWithKey: (email: string, recoveryKey: string, newPassword: string) =>
+    request<{ ok: boolean; message: string; newRecoveryKey: string }>("/api/auth/reset-with-key", {
+      method: "POST",
+      body: JSON.stringify({ email, recoveryKey, newPassword }),
+    }),
+  rotateRecoveryKey: () =>
+    request<{ ok: boolean; recoveryKey: string }>("/api/auth/recovery-key/rotate", { method: "POST" }),
   me: () => request<{ user: User }>("/api/auth/me"),
   updatePreferences: (data: { theme?: "light" | "dark" | "system"; name?: string; newPassword?: string }) =>
     request<{ user: User }>("/api/auth/preferences", { method: "PATCH", body: JSON.stringify(data) }),
@@ -81,6 +79,10 @@ export const api = {
 
   getOverview: (bookId: string, year: number, month: number) =>
     request<OverviewResponse>(`/api/books/${bookId}/overview?year=${year}&month=${month}`),
+  getTransactionsRange: (bookId: string, from: string, to: string) =>
+    request<{ transactions: Transaction[] }>(
+      `/api/books/${bookId}/transactions?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`
+    ),
 
   createBank: (bookId: string, data: { name: string; slug: Bank["slug"]; monogram: string; color: string }) =>
     request<{ bank: Bank }>(`/api/books/${bookId}/banks`, { method: "POST", body: JSON.stringify(data) }),
@@ -124,6 +126,11 @@ export const api = {
   deleteReserve: (bookId: string, reserveId: string) =>
     request<{ ok: boolean }>(`/api/books/${bookId}/reserves/${reserveId}`, { method: "DELETE" }),
 
+  createInvestment: (bookId: string, data: Record<string, unknown>) =>
+    request<{ investment: Investment }>(`/api/books/${bookId}/investments`, { method: "POST", body: JSON.stringify(data) }),
+  deleteInvestment: (bookId: string, investmentId: string) =>
+    request<{ ok: boolean }>(`/api/books/${bookId}/investments/${investmentId}`, { method: "DELETE" }),
+
   createCategory: (bookId: string, data: { name: string; color: string; icon: string }) =>
     request<{ category: Category }>(`/api/books/${bookId}/categories`, { method: "POST", body: JSON.stringify(data) }),
   deleteCategory: (bookId: string, catId: string) =>
@@ -144,13 +151,13 @@ export const api = {
     const query = qs.toString();
     return `/api/books/${bookId}/export/csv${query ? `?${query}` : ""}`;
   },
-  eventsUrl: () => `${API_BASE}/api/events`,
+  eventsUrl: () => cloudTransport.buildUrl("/api/events"),
 };
 
 export async function downloadCsv(bookId: string, year?: number, month?: number): Promise<void> {
   const path = api.exportCsvPath(bookId, year, month);
   const token = getStoredToken();
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(cloudTransport.buildUrl(path), {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) throw new Error("Não foi possível exportar o CSV.");

@@ -1,47 +1,196 @@
-import { useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   ArrowDownRight,
   ArrowLeftRight,
+  ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
-  ChevronRight,
+  Check,
+  ChevronDown,
+  Filter,
+  Landmark,
+  Layers,
+  Lock,
+  Pencil,
   PiggyBank,
   Plus,
   Search,
-  ShoppingBag,
-  Sparkles,
+  SlidersHorizontal,
+  Tag,
+  Trash2,
   TriangleAlert,
   Wallet,
+  X,
 } from "lucide-react";
-import { formatBRL, type Transaction } from "@folio/shared";
+import { formatBRL, type BankSlug, type Transaction } from "@folio/shared";
+import { api } from "../api/client";
 import { useApp } from "../context/AppContext";
 import { BANK_STYLES } from "../components/BankCard";
-import { BankChip } from "../components/BankChip";
 import { DonutChart } from "../components/DonutChart";
-import { StatusBadge } from "../components/StatusBadge";
 import { EmptyState, ErrorCard, MonthSkeleton } from "../components/States";
 import { YearMonthBar } from "../components/YearMonthBar";
 
-const MONTH_FULL = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
+const MONTH_FULL = [
+  "Janeiro",
+  "Fevereiro",
+  "Março",
+  "Abril",
+  "Maio",
+  "Junho",
+  "Julho",
+  "Agosto",
+  "Setembro",
+  "Outubro",
+  "Novembro",
+  "Dezembro",
+];
+
+type SortCol = "date" | "description" | "bank" | "mode" | "amount";
+type SortDir = "asc" | "desc";
+
+interface SortLevel {
+  col: SortCol;
+  dir: SortDir;
+}
+
+type FilterGroup = "origem" | "modalidade" | "banco" | "categoria";
+
+interface FilterOption {
+  id: string;
+  label: string;
+  group: FilterGroup;
+  groupLabel: string;
+}
+
+const COL_LABELS: Record<SortCol, string> = {
+  date: "Data",
+  description: "Lançamento",
+  bank: "Origem / Banco",
+  mode: "Modalidade",
+  amount: "Valor",
+};
+
+const BANK_CHIP_STYLE: Record<BankSlug | "wallet", { bg: string; text: string }> = {
+  nubank: { bg: "var(--bank-nubank-soft)", text: "var(--bank-nubank)" },
+  itau: { bg: "var(--bank-itau-soft)", text: "var(--bank-itau)" },
+  picpay: { bg: "var(--bank-picpay-soft)", text: "var(--bank-picpay)" },
+  mp: { bg: "var(--bank-mp-soft)", text: "var(--bank-mp)" },
+  custom: { bg: "var(--folio-accent-soft)", text: "var(--folio-accent-text)" },
+  wallet: { bg: "var(--bank-wallet-soft)", text: "var(--bank-wallet)" },
+};
+
+function isOpenFinanceTx(tx: Transaction): boolean {
+  return tx.tags.some((t) => t.toLowerCase() === "open-finance" || t.toLowerCase() === "open_finance");
+}
+
+function formatShortDate(iso: string): string {
+  const parts = iso.split("-");
+  if (parts.length === 3) return `${parts[2]}/${parts[1]}`;
+  return iso;
+}
+
+function getModeLabel(tx: Transaction): string {
+  if (tx.isPix) return "Pix";
+  if (tx.installmentNumber && tx.installmentTotal) return `Parcela ${tx.installmentNumber}/${tx.installmentTotal}`;
+  if (tx.recurrenceGroupId) return "Recorrência";
+  if (tx.kind === "income") return "Entrada";
+  if (tx.kind === "transfer") return "Transferência";
+  return "Lançamento";
+}
+
+function getModeGroupKey(tx: Transaction): string {
+  if (tx.isPix) return "Pix";
+  if (tx.installmentNumber && tx.installmentTotal) return "Parcelamento";
+  if (tx.recurrenceGroupId) return "Recorrência";
+  if (tx.kind === "income") return "Entrada";
+  if (tx.kind === "transfer") return "Transferência";
+  return "Avulso";
+}
+
+function GroupIcon({ group }: { group: FilterGroup }) {
+  switch (group) {
+    case "banco":
+      return <Landmark className="w-3 h-3 shrink-0" />;
+    case "categoria":
+      return <Tag className="w-3 h-3 shrink-0" />;
+    case "modalidade":
+      return <SlidersHorizontal className="w-3 h-3 shrink-0" />;
+    default:
+      return <Layers className="w-3 h-3 shrink-0" />;
+  }
+}
 
 export function MesScreen({
   onNewTransaction,
   onNewTransfer,
   onSelectTransaction,
+  onEditTransaction,
 }: {
   onNewTransaction: () => void;
   onNewTransfer: () => void;
   onSelectTransaction: (tx: Transaction) => void;
+  onEditTransaction: (tx: Transaction) => void;
 }) {
   const {
-    overview, loadingOverview, overviewError, refresh,
-    year, setYear, month, setMonth,
-    activeBankFilter, setActiveBankFilter,
-    highlightedAiTxId, setRoute,
+    activeBookId,
+    overview,
+    loadingOverview,
+    overviewError,
+    refresh,
+    year,
+    setYear,
+    month,
+    setMonth,
+    activeBankFilter,
+    setActiveBankFilter,
+    openBankDetail,
+    showToast,
   } = useApp();
 
-  const [tab, setTab] = useState<"all" | "expense" | "income" | "transfer">("all");
+  // Apenas 2 seções principais: Receitas e Despesas (clicar na ativa mostra ambas)
+  const [section, setSection] = useState<"income" | "expense" | null>("expense");
+  const [selectedFilters, setSelectedFilters] = useState<string[]>([]);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [showFilters, setShowFilters] = useState(false);
+  const [showSortPanel, setShowSortPanel] = useState(false);
   const [query, setQuery] = useState("");
-  const [sortBy, setSortBy] = useState<"date" | "amount">("date");
+  const [sortLevels, setSortLevels] = useState<SortLevel[]>([{ col: "date", dir: "desc" }]);
+  const [groupDepth, setGroupDepth] = useState<0 | 1 | 2>(0);
+
+  const filterWrapRef = useRef<HTMLDivElement | null>(null);
+  const sortWrapRef = useRef<HTMLDivElement | null>(null);
+  const filterSearchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (showFilters) {
+      setTimeout(() => filterSearchRef.current?.focus(), 0);
+    }
+  }, [showFilters]);
+
+  useEffect(() => {
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (showFilters && filterWrapRef.current && !filterWrapRef.current.contains(target)) {
+        setShowFilters(false);
+      }
+      if (showSortPanel && sortWrapRef.current && !sortWrapRef.current.contains(target)) {
+        setShowSortPanel(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowFilters(false);
+        setShowSortPanel(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showFilters, showSortPanel]);
 
   const banks = overview?.banks || [];
   const accounts = overview?.accounts || [];
@@ -51,35 +200,249 @@ export function MesScreen({
   const bankById = useMemo(() => new Map(banks.map((b) => [b.id, b])), [banks]);
   const accById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const catById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
+  const walletAcc = useMemo(() => accounts.find((a) => a.type === "wallet"), [accounts]);
+
+  // Catálogo completo de opções de filtro para o popover multi-seleção
+  const allFilterOptions = useMemo<FilterOption[]>(() => {
+    const opts: FilterOption[] = [
+      { id: "orig:planejamento", label: "Previstos & Planejamento", group: "origem", groupLabel: "Origem" },
+      { id: "orig:open_finance", label: "Open Finance · Imutáveis", group: "origem", groupLabel: "Origem" },
+      { id: "orig:ia", label: "Lançados pela IA", group: "origem", groupLabel: "Origem" },
+      { id: "mod:pix", label: "Pix", group: "modalidade", groupLabel: "Modalidade" },
+      { id: "mod:parcelamento", label: "Parcelamento", group: "modalidade", groupLabel: "Modalidade" },
+      { id: "mod:recorrencia", label: "Recorrência", group: "modalidade", groupLabel: "Modalidade" },
+      { id: "mod:transferencia", label: "Transferências", group: "modalidade", groupLabel: "Modalidade" },
+      { id: "mod:estornado", label: "Estornados", group: "modalidade", groupLabel: "Modalidade" },
+    ];
+    for (const b of banks) {
+      opts.push({ id: `bank:${b.slug}`, label: b.name, group: "banco", groupLabel: "Banco" });
+    }
+    if (walletAcc) {
+      opts.push({ id: "bank:carteira", label: "Carteira", group: "banco", groupLabel: "Conta" });
+    }
+    for (const c of categories) {
+      opts.push({ id: `cat:${c.id}`, label: c.name, group: "categoria", groupLabel: "Categoria" });
+    }
+    return opts;
+  }, [banks, walletAcc, categories]);
+
+  const filterOptById = useMemo(() => new Map(allFilterOptions.map((o) => [o.id, o])), [allFilterOptions]);
+
+  const toggleFilterId = (id: string) => {
+    setSelectedFilters((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const clearAllFilters = () => {
+    setSelectedFilters([]);
+    setActiveBankFilter("todos");
+  };
 
   const negativeAccounts = useMemo(
     () => accounts.filter((a) => a.type === "checking" && a.balanceCents < 0),
     [accounts]
   );
 
+  const getBankName = (tx: Transaction) => {
+    const acc = accById.get(tx.accountId);
+    const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
+    return bank ? bank.name : acc?.name || "Carteira";
+  };
+
+  const getGroupValue = (tx: Transaction, col: SortCol): string => {
+    switch (col) {
+      case "date":
+        return formatShortDate(tx.date);
+      case "bank":
+        return getBankName(tx);
+      case "mode":
+        return getModeGroupKey(tx);
+      case "description":
+        return (tx.description[0] || "#").toUpperCase();
+      case "amount":
+        return tx.amountCents >= 100000 ? "Acima de R$ 1.000" : tx.amountCents >= 20000 ? "R$ 200 a R$ 1.000" : "Até R$ 200";
+    }
+  };
+
+  const compareByCol = (a: Transaction, b: Transaction, col: SortCol, dir: SortDir): number => {
+    let cmp = 0;
+    switch (col) {
+      case "date":
+        cmp = a.date.localeCompare(b.date);
+        break;
+      case "description":
+        cmp = a.description.localeCompare(b.description, "pt-BR");
+        break;
+      case "bank":
+        cmp = getBankName(a).localeCompare(getBankName(b), "pt-BR");
+        break;
+      case "mode":
+        cmp = getModeLabel(a).localeCompare(getModeLabel(b), "pt-BR");
+        break;
+      case "amount":
+        cmp = a.amountCents - b.amountCents;
+        break;
+    }
+    return dir === "asc" ? cmp : -cmp;
+  };
+
+  const handleHeaderSort = (col: SortCol, multi: boolean) => {
+    setSortLevels((prev) => {
+      const idx = prev.findIndex((s) => s.col === col);
+      if (multi) {
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = { col, dir: next[idx].dir === "asc" ? "desc" : "asc" };
+          return next;
+        }
+        if (prev.length < 2) return [...prev, { col, dir: "asc" }];
+        return [prev[0], { col, dir: "asc" }];
+      }
+      if (idx === 0 && prev.length === 1) {
+        return [{ col, dir: prev[0].dir === "asc" ? "desc" : "asc" }];
+      }
+      return [{ col, dir: col === "date" || col === "amount" ? "desc" : "asc" }];
+    });
+  };
+
   const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const origFilters = selectedFilters.filter((id) => id.startsWith("orig:"));
+    const modFilters = selectedFilters.filter((id) => id.startsWith("mod:"));
+    const bankFilters = selectedFilters.filter((id) => id.startsWith("bank:")).map((id) => id.slice(5));
+    const catFilters = selectedFilters.filter((id) => id.startsWith("cat:")).map((id) => id.slice(4));
+    const wantsTransfers = modFilters.includes("mod:transferencia");
+
     return transactions
       .filter((t) => {
-        if (tab !== "all" && t.kind !== tab) return false;
+        if (wantsTransfers) {
+          if (t.kind !== "transfer") return false;
+        } else if (section && t.kind !== section) {
+          return false;
+        }
+
+        if (origFilters.length > 0) {
+          const okOrig = origFilters.some((f) => {
+            if (f === "orig:planejamento") return !isOpenFinanceTx(t);
+            if (f === "orig:open_finance") return isOpenFinanceTx(t);
+            if (f === "orig:ia") return t.aiCreated;
+            return false;
+          });
+          if (!okOrig) return false;
+        }
+
+        const nonTransferMods = modFilters.filter((f) => f !== "mod:transferencia");
+        if (nonTransferMods.length > 0) {
+          const okMod = nonTransferMods.some((f) => {
+            if (f === "mod:pix") return t.isPix;
+            if (f === "mod:parcelamento") return Boolean(t.installmentNumber && t.installmentTotal);
+            if (f === "mod:recorrencia") return Boolean(t.recurrenceGroupId);
+            if (f === "mod:estornado") return t.refunded;
+            return false;
+          });
+          if (!okMod) return false;
+        }
+
+        const acc = accById.get(t.accountId);
+        const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
+
         if (activeBankFilter !== "todos") {
-          const acc = accById.get(t.accountId);
-          const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
           if (activeBankFilter === "carteira") {
             if (acc?.type !== "wallet") return false;
-          } else if (bank?.slug !== activeBankFilter) {
+          } else if (bank?.slug !== activeBankFilter && bank?.id !== activeBankFilter) {
             return false;
           }
         }
-        if (query.trim()) {
-          const q = query.trim().toLowerCase();
+
+        if (bankFilters.length > 0) {
+          const okBank = bankFilters.some((slug) =>
+            slug === "carteira" ? acc?.type === "wallet" : bank?.slug === slug
+          );
+          if (!okBank) return false;
+        }
+
+        if (catFilters.length > 0) {
+          if (!t.categoryId || !catFilters.includes(t.categoryId)) return false;
+        }
+
+        if (q) {
           const catName = t.categoryId ? catById.get(t.categoryId)?.name.toLowerCase() || "" : "";
-          const match = t.description.toLowerCase().includes(q) || catName.includes(q) || t.tags.some((tg) => tg.toLowerCase().includes(q));
+          const bankName = getBankName(t).toLowerCase();
+          const match =
+            t.description.toLowerCase().includes(q) ||
+            catName.includes(q) ||
+            bankName.includes(q) ||
+            t.tags.some((tg) => tg.toLowerCase().includes(q));
           if (!match) return false;
         }
         return true;
       })
-      .sort((a, b) => (sortBy === "amount" ? b.amountCents - a.amountCents : b.date.localeCompare(a.date)));
-  }, [transactions, tab, activeBankFilter, query, sortBy, accById, bankById, catById]);
+      .sort((a, b) => {
+        for (const lvl of sortLevels) {
+          const c = compareByCol(a, b, lvl.col, lvl.dir);
+          if (c !== 0) return c;
+        }
+        return b.date.localeCompare(a.date);
+      });
+  }, [transactions, section, selectedFilters, activeBankFilter, query, sortLevels, accById, bankById, catById]);
+
+  const groupedRows = useMemo(() => {
+    const effectiveDepth = Math.min(groupDepth, sortLevels.length) as 0 | 1 | 2;
+    if (effectiveDepth === 0) {
+      return [{ key: "__flat__", label: "", subGroups: [{ key: "__flat__", label: "", items: filtered }] }];
+    }
+    const lvl1 = sortLevels[0];
+    const lvl2 = effectiveDepth === 2 ? sortLevels[1] : null;
+    const map1 = new Map<string, Transaction[]>();
+    for (const tx of filtered) {
+      const k1 = getGroupValue(tx, lvl1.col);
+      const arr = map1.get(k1) || [];
+      arr.push(tx);
+      map1.set(k1, arr);
+    }
+    return Array.from(map1.entries()).map(([k1, items1]) => {
+      if (!lvl2) {
+        return { key: k1, label: k1, subGroups: [{ key: "__flat__", label: "", items: items1 }] };
+      }
+      const map2 = new Map<string, Transaction[]>();
+      for (const tx of items1) {
+        const k2 = getGroupValue(tx, lvl2.col);
+        const arr = map2.get(k2) || [];
+        arr.push(tx);
+        map2.set(k2, arr);
+      }
+      return {
+        key: k1,
+        label: k1,
+        subGroups: Array.from(map2.entries()).map(([k2, items2]) => ({
+          key: `${k1}::${k2}`,
+          label: k2,
+          items: items2,
+        })),
+      };
+    });
+  }, [filtered, groupDepth, sortLevels]);
+
+  // Opções visíveis no popover de filtros (selecionados no topo, depois os demais)
+  const popoverFilterLists = useMemo(() => {
+    const fq = filterQuery.trim().toLowerCase();
+    const matches = allFilterOptions.filter(
+      (o) => !fq || o.label.toLowerCase().includes(fq) || o.groupLabel.toLowerCase().includes(fq)
+    );
+    const chosen = matches.filter((o) => selectedFilters.includes(o.id));
+    const rest = matches.filter((o) => !selectedFilters.includes(o.id));
+    return { chosen, rest };
+  }, [allFilterOptions, filterQuery, selectedFilters]);
+
+  const handleDelete = async (tx: Transaction) => {
+    if (isOpenFinanceTx(tx)) return;
+    try {
+      await api.deleteTransaction(activeBookId, tx.id);
+      await refresh();
+      showToast({ text: `Lançamento "${tx.description}" removido.`, tone: "success" });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    }
+  };
 
   if (overviewError) return <ErrorCard message={overviewError} onRetry={refresh} />;
   if (loadingOverview && !overview) return <MonthSkeleton />;
@@ -88,31 +451,45 @@ export function MesScreen({
   const { summary } = overview;
   const expenseRatio = summary.incomeCents > 0 ? Math.round((summary.expenseCents / summary.incomeCents) * 100) : 0;
 
-  // Resumo por banco para o Strip horizontal
   const bankStrip = banks.map((b) => {
-    const cc = accounts.find((a) => a.bankId === b.id && a.type === "checking");
-    const card = accounts.find((a) => a.bankId === b.id && a.type === "card");
+    const bankAccs = accounts.filter((a) => a.bankId === b.id);
+    const cc = bankAccs.find((a) => a.type === "checking");
+    const card = bankAccs.find((a) => a.type === "card");
     const inv = overview.invoices.find((i) => i.cardId === card?.id);
-    return { bank: b, cc, card, inv };
+    const accIds = new Set(bankAccs.map((a) => a.id));
+    const reserveCents = overview.reserves
+      .filter((r) => accIds.has(r.checkingAccountId))
+      .reduce((s, r) => s + r.balanceCents, 0);
+    return { bank: b, cc, card, inv, reserveCents };
   });
-  const walletAcc = accounts.find((a) => a.type === "wallet");
+
+  const incomeCount = transactions.filter((t) => t.kind === "income").length;
+  const expenseCount = transactions.filter((t) => t.kind === "expense").length;
+  const totalActiveFilters = selectedFilters.length + (activeBankFilter !== "todos" ? 1 : 0);
+
+  const renderSortIcon = (col: SortCol) => {
+    const idx = sortLevels.findIndex((s) => s.col === col);
+    if (idx === -1) return <ArrowUpDown className="w-3 h-3 opacity-35" />;
+    const Icon = sortLevels[idx].dir === "asc" ? ArrowUp : ArrowDown;
+    return (
+      <span className="inline-flex items-center gap-0.5 text-folio-accent-text">
+        <Icon className="w-3 h-3" />
+        {sortLevels.length > 1 && <span className="text-[9px] font-extrabold">{idx + 1}</span>}
+      </span>
+    );
+  };
 
   return (
-    <div className="space-y-6">
-      {/* Cabeçalho + Alerta Saldo Negativo + CTA Primário Único */}
+    <div className="space-y-5">
+      {/* Cabeçalho limpo */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-2xl font-bold tracking-tight text-folio-text">
-              {MONTH_FULL[month - 1]} {year}
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-folio-accent-soft text-folio-accent-text">
-              Livro {overview.book.name}
-            </span>
-          </div>
-          <p className="text-xs text-folio-muted mt-0.5">
-            Visão mensal consolidada · Bancos separados · Atualização em tempo real
-          </p>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-2xl font-bold tracking-tight text-folio-text">
+            {MONTH_FULL[month - 1]} {year}
+          </h1>
+          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-folio-accent-soft text-folio-accent-text">
+            Livro {overview.book.name}
+          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -122,11 +499,11 @@ export function MesScreen({
               <button
                 key={acc.id}
                 type="button"
-                onClick={() => setRoute("contas")}
+                onClick={() => (b ? openBankDetail(b.id) : undefined)}
                 className="inline-flex items-center gap-2 min-h-[32px] px-3 py-1.5 rounded-full bg-folio-aviso-soft border border-folio-aviso/40 text-folio-aviso text-xs font-semibold cursor-pointer hover:opacity-90 transition-opacity duration-150"
               >
                 <TriangleAlert className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate tabular-nums">{b?.name || acc.name} · {formatBRL(acc.balanceCents)} · Saldo negativo</span>
+                <span className="truncate tabular-nums">{b?.name || acc.name} · {formatBRL(acc.balanceCents)}</span>
               </button>
             );
           })}
@@ -134,7 +511,7 @@ export function MesScreen({
           <button
             type="button"
             onClick={onNewTransfer}
-            className="folio-btn px-4 py-2.5 bg-folio-surface border border-folio-line-strong text-folio-text text-sm hover:bg-folio-elevated"
+            className="folio-btn px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-sm hover:bg-folio-elevated"
           >
             <ArrowLeftRight className="w-4 h-4" />
             Transferir
@@ -143,7 +520,7 @@ export function MesScreen({
           <button
             type="button"
             onClick={onNewTransaction}
-            className="folio-btn px-5 py-2.5 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-sm"
+            className="folio-btn px-5 py-2 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-sm"
           >
             <Plus className="w-4 h-4" />
             Novo lançamento
@@ -151,14 +528,14 @@ export function MesScreen({
         </div>
       </div>
 
-      {/* Faixa de Ano e Mês (Simple Finances) */}
+      {/* Faixa de Ano (dropdown) e 12 Meses ocupando 100% da largura */}
       <div className="bg-folio-surface border border-folio-line rounded-2xl px-4 py-2.5">
         <YearMonthBar year={year} month={month} onYearChange={setYear} onMonthChange={setMonth} />
       </div>
 
-      {/* 3 Cards de Resumo + Donut vetorial por Categoria */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-2.5 xl:col-span-3 bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
+      {/* 4 Cards de Resumo com tamanho e proporção idênticos */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-folio-muted">Receitas</span>
             <span className="w-8 h-8 rounded-lg bg-folio-receita-soft text-folio-receita flex items-center justify-center">
@@ -168,12 +545,12 @@ export function MesScreen({
           <div className="text-[22px] font-bold tracking-tight tabular-nums text-folio-receita">
             {formatBRL(summary.incomeCents)}
           </div>
-          <div className="text-xs text-folio-muted">
-            {transactions.filter((t) => t.kind === "income").length} entradas no mês
+          <div className="text-xs text-folio-muted tabular-nums">
+            {incomeCount} {incomeCount === 1 ? "entrada" : "entradas"}
           </div>
         </div>
 
-        <div className="lg:col-span-2.5 xl:col-span-3 bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
+        <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-folio-muted">Despesas</span>
             <span className="w-8 h-8 rounded-lg bg-folio-despesa-soft text-folio-despesa flex items-center justify-center">
@@ -186,7 +563,7 @@ export function MesScreen({
           <div className="text-xs text-folio-muted tabular-nums">{expenseRatio}% das receitas</div>
         </div>
 
-        <div className="lg:col-span-3 xl:col-span-2 bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
+        <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-folio-muted">Economia · Saldo</span>
             <span className="w-8 h-8 rounded-lg bg-folio-accent-soft text-folio-accent-text flex items-center justify-center">
@@ -201,14 +578,14 @@ export function MesScreen({
           </div>
         </div>
 
-        <div className="lg:col-span-4 xl:col-span-4 bg-folio-surface border border-folio-line rounded-2xl p-5 flex items-center">
-          <DonutChart slices={summary.byCategory} totalCents={summary.expenseCents} />
+        <div className="bg-folio-surface border border-folio-line rounded-2xl p-3 flex items-center min-w-0">
+          <DonutChart slices={summary.byCategory} totalCents={summary.expenseCents} compact />
         </div>
       </div>
 
-      {/* Strip interativo dos 4 Bancos Principais + Carteira */}
+      {/* Strip dos Bancos + Carteira: 1 clique filtra, 2 cliques abre a tela do banco */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        {bankStrip.map(({ bank, cc, inv }) => {
+        {bankStrip.map(({ bank, cc, inv, reserveCents }) => {
           const st = BANK_STYLES[bank.slug] || BANK_STYLES.custom;
           const isNeg = (cc?.balanceCents ?? 0) < 0;
           const isSelected = activeBankFilter === bank.slug;
@@ -217,16 +594,21 @@ export function MesScreen({
               key={bank.id}
               type="button"
               onClick={() => setActiveBankFilter(isSelected ? "todos" : bank.slug)}
-              className="text-left bg-folio-surface rounded-xl p-3.5 border transition-transform duration-150 cursor-pointer hover:-translate-y-0.5"
+              onDoubleClick={() => openBankDetail(bank.id)}
+              aria-pressed={isSelected}
+              className="text-left bg-folio-surface rounded-xl p-3.5 border transition duration-150 cursor-pointer hover:-translate-y-0.5"
               style={{
                 borderColor: isSelected ? st.ring : isNeg ? "var(--folio-aviso)" : "var(--folio-line)",
                 borderWidth: isSelected || isNeg ? 1.5 : 1,
                 backgroundColor: isSelected ? st.softVar : "var(--folio-surface)",
               }}
             >
-              <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="w-6 h-6 rounded-md text-[10px] font-bold text-white flex items-center justify-center shrink-0" style={{ backgroundColor: st.badgeBg }}>
+                  <span
+                    className="w-6 h-6 rounded-md text-[10px] font-bold text-white flex items-center justify-center shrink-0"
+                    style={{ backgroundColor: st.badgeBg }}
+                  >
                     {bank.monogram}
                   </span>
                   <span className="text-xs font-bold text-folio-text truncate">{bank.name}</span>
@@ -237,8 +619,13 @@ export function MesScreen({
                 {cc ? formatBRL(cc.balanceCents) : "—"}
               </div>
               <div className="text-[11px] text-folio-muted mt-0.5 truncate tabular-nums">
-                {isNeg ? "Saldo negativo" : inv ? `Fatura ${formatBRL(inv.totalCents)}` : "Conta corrente"}
+                {inv ? `Fatura ${formatBRL(inv.totalCents)}` : "Conta corrente"}
               </div>
+              {reserveCents > 0 && (
+                <div className="text-[11px] font-semibold text-folio-receita mt-0.5 truncate tabular-nums">
+                  Reservas {formatBRL(reserveCents)}
+                </div>
+              )}
             </button>
           );
         })}
@@ -247,13 +634,14 @@ export function MesScreen({
           <button
             type="button"
             onClick={() => setActiveBankFilter(activeBankFilter === "carteira" ? "todos" : "carteira")}
-            className="text-left bg-folio-surface rounded-xl p-3.5 border transition-transform duration-150 cursor-pointer hover:-translate-y-0.5"
+            aria-pressed={activeBankFilter === "carteira"}
+            className="text-left bg-folio-surface rounded-xl p-3.5 border transition duration-150 cursor-pointer hover:-translate-y-0.5"
             style={{
               borderColor: activeBankFilter === "carteira" ? "var(--bank-wallet)" : "var(--folio-line)",
               borderWidth: activeBankFilter === "carteira" ? 1.5 : 1,
             }}
           >
-            <div className="flex items-center gap-2 mb-2">
+            <div className="flex items-center gap-2 mb-1.5">
               <span className="w-6 h-6 rounded-md bg-folio-subtle text-folio-text-sec flex items-center justify-center shrink-0">
                 <Wallet className="w-3.5 h-3.5" />
               </span>
@@ -265,159 +653,501 @@ export function MesScreen({
         )}
       </div>
 
-      {/* Painel de Lançamentos: Abas + Busca + Chips de Banco + Lista */}
-      <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-1 p-1 bg-folio-subtle rounded-xl">
-            {([
-              ["all", `Todos (${transactions.length})`],
-              ["expense", `Despesas (${transactions.filter((t) => t.kind === "expense").length})`],
-              ["income", `Receitas (${transactions.filter((t) => t.kind === "income").length})`],
-              ["transfer", `Transferências (${transactions.filter((t) => t.kind === "transfer").length})`],
-            ] as const).map(([id, label]) => (
+      {/* Tabela Compacta: 2 seções (Receitas / Despesas) + Popover Filtros estilo checklist + Popover Ordenar/Agrupar */}
+      <section className="bg-folio-surface border border-folio-line rounded-2xl">
+        <div className="px-4 py-3 border-b border-folio-line flex flex-wrap items-center justify-between gap-3">
+          {/* Esquerda: 2 seções + chips dos filtros ativos */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 p-1 bg-folio-subtle rounded-xl" role="tablist">
               <button
-                key={id}
                 type="button"
-                onClick={() => setTab(id)}
-                className={`min-h-[28px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors duration-150 cursor-pointer tabular-nums ${
-                  tab === id ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted hover:text-folio-text"
+                role="tab"
+                aria-selected={section === "income"}
+                onClick={() => setSection((curr) => (curr === "income" ? null : "income"))}
+                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer tabular-nums ${
+                  section === "income"
+                    ? "bg-folio-surface text-folio-receita shadow-xs"
+                    : "text-folio-muted hover:text-folio-text"
                 }`}
               >
-                {label}
+                Receitas ({incomeCount})
               </button>
-            ))}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={section === "expense"}
+                onClick={() => setSection((curr) => (curr === "expense" ? null : "expense"))}
+                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer tabular-nums ${
+                  section === "expense"
+                    ? "bg-folio-surface text-folio-despesa shadow-xs"
+                    : "text-folio-muted hover:text-folio-text"
+                }`}
+              >
+                Despesas ({expenseCount})
+              </button>
+            </div>
+
+            {activeBankFilter !== "todos" && (
+              <button
+                type="button"
+                onClick={() => setActiveBankFilter("todos")}
+                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-folio-accent-soft border border-folio-accent/40 text-folio-accent-text hover:opacity-85 cursor-pointer"
+              >
+                <span>
+                  {activeBankFilter === "carteira"
+                    ? "Carteira"
+                    : banks.find((b) => b.slug === activeBankFilter)?.name || activeBankFilter}
+                </span>
+                <X className="w-3 h-3" />
+              </button>
+            )}
+
+            {selectedFilters.map((id) => {
+              const opt = filterOptById.get(id);
+              if (!opt) return null;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => toggleFilterId(id)}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-folio-accent-soft border border-folio-accent/40 text-folio-accent-text hover:opacity-85 cursor-pointer"
+                >
+                  <span>{opt.label}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              );
+            })}
+
+            {totalActiveFilters > 0 && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="text-xs font-semibold text-folio-muted hover:text-folio-text px-1 cursor-pointer"
+              >
+                Limpar filtros
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 flex-1 max-w-md justify-end">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-folio-muted absolute left-3 top-1/2 -translate-y-1/2" />
+          {/* Direita: Busca + Popover Filtros + Popover Ordenar/Agrupar */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-52">
+              <Search className="w-3.5 h-3.5 text-folio-muted absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Buscar lançamento, categoria ou #etiqueta..."
-                className="w-full h-9 pl-9 pr-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs text-folio-text focus:border-folio-accent"
+                placeholder="Buscar..."
+                className="w-full h-8 pl-8 pr-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs text-folio-text"
               />
             </div>
-            <select
-              aria-label="Ordenar por"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as "date" | "amount")}
-              className="h-9 px-2.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs font-semibold text-folio-text-sec"
-            >
-              <option value="date">Mais recentes</option>
-              <option value="amount">Maior valor</option>
-            </select>
+
+            {/* Botão + Popover ancorado de Filtros (padrão checklist com busca e rodapé X de Y) */}
+            <div className="relative" ref={filterWrapRef}>
+              <button
+                type="button"
+                aria-expanded={showFilters}
+                aria-haspopup="listbox"
+                onClick={() => {
+                  setShowFilters((v) => !v);
+                  setShowSortPanel(false);
+                }}
+                className={`h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border cursor-pointer transition ${
+                  showFilters || selectedFilters.length > 0
+                    ? "bg-folio-accent-soft border-folio-accent text-folio-accent-text"
+                    : "bg-folio-elevated border-folio-line-strong text-folio-text-sec hover:text-folio-text"
+                }`}
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span>Filtros{selectedFilters.length > 0 ? ` (${selectedFilters.length})` : ""}</span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-150 ${showFilters ? "rotate-180" : ""}`} />
+              </button>
+
+              {showFilters && (
+                <div
+                  role="dialog"
+                  aria-label="Mais filtros"
+                  className="absolute right-0 mt-2 z-50 w-72 rounded-xl bg-folio-surface border border-folio-line-strong shadow-2xl overflow-hidden flex flex-col"
+                >
+                  {/* Busca interna do popover */}
+                  <div className="p-2.5 border-b border-folio-line">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-folio-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        ref={filterSearchRef}
+                        type="text"
+                        value={filterQuery}
+                        onChange={(e) => setFilterQuery(e.target.value)}
+                        placeholder="Buscar filtros..."
+                        className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-folio-elevated border border-folio-accent text-xs text-folio-text placeholder:text-folio-muted focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Lista rolável com selecionados fixados no topo */}
+                  <div className="max-h-72 overflow-y-auto py-1" role="listbox" aria-multiselectable="true">
+                    {popoverFilterLists.chosen.length > 0 && (
+                      <div className="pb-1 mb-1 border-b border-folio-line">
+                        {popoverFilterLists.chosen.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="option"
+                            aria-selected="true"
+                            onClick={() => toggleFilterId(opt.id)}
+                            className="w-full px-3 py-2 flex items-start gap-2.5 text-left bg-folio-elevated/80 border-l-2 border-folio-accent hover:bg-folio-subtle transition cursor-pointer"
+                          >
+                            <span className="mt-0.5 w-4 h-4 rounded flex items-center justify-center bg-folio-accent text-folio-on-accent shrink-0">
+                              <Check className="w-3 h-3 stroke-[3]" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold text-folio-text truncate">{opt.label}</div>
+                              <div className="text-[11px] text-folio-muted flex items-center gap-1 mt-0.5">
+                                <GroupIcon group={opt.group} />
+                                <span>{opt.groupLabel}</span>
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {popoverFilterLists.rest.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        aria-selected="false"
+                        onClick={() => toggleFilterId(opt.id)}
+                        className="w-full px-3 py-2 flex items-start gap-2.5 text-left border-l-2 border-transparent hover:bg-folio-elevated transition cursor-pointer"
+                      >
+                        <span className="mt-0.5 w-4 h-4 rounded border border-folio-line-strong bg-folio-surface shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium text-folio-text truncate">{opt.label}</div>
+                          <div className="text-[11px] text-folio-muted flex items-center gap-1 mt-0.5">
+                            <GroupIcon group={opt.group} />
+                            <span>{opt.groupLabel}</span>
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+
+                    {popoverFilterLists.chosen.length === 0 && popoverFilterLists.rest.length === 0 && (
+                      <div className="px-3 py-6 text-center text-xs text-folio-muted">Nenhum filtro encontrado.</div>
+                    )}
+                  </div>
+
+                  {/* Rodapé fixo: Limpar seleção + contador X de Y */}
+                  <div className="px-3 py-2.5 border-t border-folio-line bg-folio-elevated/60 flex items-center justify-between text-xs">
+                    <button
+                      type="button"
+                      disabled={selectedFilters.length === 0}
+                      onClick={() => setSelectedFilters([])}
+                      className="font-semibold text-folio-text-sec hover:text-folio-text disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      Limpar seleção
+                    </button>
+                    <span className="text-folio-muted tabular-nums font-medium">
+                      {selectedFilters.length} de {allFilterOptions.length}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Botão + Popover ancorado de Ordenar / Agrupar */}
+            <div className="relative" ref={sortWrapRef}>
+              <button
+                type="button"
+                aria-expanded={showSortPanel}
+                onClick={() => {
+                  setShowSortPanel((v) => !v);
+                  setShowFilters(false);
+                }}
+                className={`h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border cursor-pointer transition ${
+                  showSortPanel || groupDepth > 0 || sortLevels.length > 1
+                    ? "bg-folio-accent-soft border-folio-accent text-folio-accent-text"
+                    : "bg-folio-elevated border-folio-line-strong text-folio-text-sec hover:text-folio-text"
+                }`}
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>Ordenar / Agrupar</span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-150 ${showSortPanel ? "rotate-180" : ""}`} />
+              </button>
+
+              {showSortPanel && (
+                <div
+                  role="dialog"
+                  aria-label="Ordenar e agrupar"
+                  className="absolute right-0 mt-2 z-50 w-80 rounded-xl bg-folio-surface border border-folio-line-strong shadow-2xl overflow-hidden"
+                >
+                  <div className="p-3.5 space-y-3.5 text-xs">
+                    <div className="space-y-1.5">
+                      <label className="block font-semibold text-folio-muted uppercase tracking-wider text-[10px]">
+                        Nível 1
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={sortLevels[0]?.col || "date"}
+                          onChange={(e) => {
+                            const col = e.target.value as SortCol;
+                            setSortLevels((prev) => [
+                              { col, dir: prev[0]?.dir || "desc" },
+                              ...(prev[1] && prev[1].col !== col ? [prev[1]] : []),
+                            ]);
+                          }}
+                          className="flex-1 h-8 px-2.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs text-folio-text"
+                        >
+                          {Object.entries(COL_LABELS).map(([k, lbl]) => (
+                            <option key={k} value={k}>{lbl}</option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSortLevels((prev) => [
+                              { col: prev[0].col, dir: prev[0].dir === "asc" ? "desc" : "asc" },
+                              ...prev.slice(1),
+                            ])
+                          }
+                          className="h-8 px-2.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-folio-text font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {sortLevels[0]?.dir === "asc" ? <ArrowUp className="w-3.5 h-3.5" /> : <ArrowDown className="w-3.5 h-3.5" />}
+                          {sortLevels[0]?.dir === "asc" ? "Asc" : "Desc"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block font-semibold text-folio-muted uppercase tracking-wider text-[10px]">
+                        Nível 2
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={sortLevels[1]?.col || ""}
+                          onChange={(e) => {
+                            const v = e.target.value as SortCol | "";
+                            if (!v) {
+                              setSortLevels((prev) => [prev[0]]);
+                              if (groupDepth === 2) setGroupDepth(1);
+                            } else {
+                              setSortLevels((prev) => [prev[0], { col: v, dir: prev[1]?.dir || "desc" }]);
+                            }
+                          }}
+                          className="flex-1 h-8 px-2.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs text-folio-text"
+                        >
+                          <option value="">Nenhum</option>
+                          {Object.entries(COL_LABELS)
+                            .filter(([k]) => k !== sortLevels[0]?.col)
+                            .map(([k, lbl]) => (
+                              <option key={k} value={k}>{lbl}</option>
+                            ))}
+                        </select>
+                        {sortLevels[1] && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSortLevels((prev) => [
+                                prev[0],
+                                { col: prev[1].col, dir: prev[1].dir === "asc" ? "desc" : "asc" },
+                              ])
+                            }
+                            className="h-8 px-2.5 rounded-lg bg-folio-elevated border border-folio-line-strong text-folio-text font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {sortLevels[1].dir === "asc" ? <ArrowUp className="w-3.5 h-3.5" /> : <ArrowDown className="w-3.5 h-3.5" />}
+                            {sortLevels[1].dir === "asc" ? "Asc" : "Desc"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-folio-muted uppercase tracking-wider text-[10px]">
+                        Agrupar por coluna
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {([0, 1, 2] as const).map((d) => {
+                          const disabled = d === 2 && sortLevels.length < 2;
+                          return (
+                            <button
+                              key={d}
+                              type="button"
+                              disabled={disabled}
+                              onClick={() => setGroupDepth(d)}
+                              className={`h-8 rounded-lg font-semibold border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                groupDepth === d
+                                  ? "bg-folio-accent text-folio-on-accent border-folio-accent"
+                                  : "bg-folio-elevated border-folio-line text-folio-text-sec hover:border-folio-line-strong"
+                              }`}
+                            >
+                              {d === 0 ? "Sem grupo" : `${d} nível${d > 1 ? "s" : ""}`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="px-3.5 py-2.5 border-t border-folio-line bg-folio-elevated/60 flex items-center justify-between text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSortLevels([{ col: "date", dir: "desc" }]);
+                        setGroupDepth(0);
+                      }}
+                      className="font-semibold text-folio-text-sec hover:text-folio-text cursor-pointer"
+                    >
+                      Restaurar padrão
+                    </button>
+                    <span className="text-folio-muted tabular-nums font-medium">
+                      {sortLevels.length} {sortLevels.length === 1 ? "nível" : "níveis"}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Chips de filtro rápido por banco */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          <BankChip slug="todos" label="Todos" selected={activeBankFilter === "todos"} onClick={() => setActiveBankFilter("todos")} />
-          {banks.map((b) => (
-            <BankChip
-              key={b.id}
-              slug={b.slug}
-              monogram={b.monogram}
-              label={b.name}
-              selected={activeBankFilter === b.slug}
-              onClick={() => setActiveBankFilter(b.slug)}
-            />
-          ))}
-          <BankChip slug="carteira" label="Carteira" selected={activeBankFilter === "carteira"} onClick={() => setActiveBankFilter("carteira")} />
-        </div>
-
-        {/* Lista */}
+        {/* Tabela compacta */}
         {filtered.length === 0 ? (
-          <EmptyState
-            title="Nenhum lançamento neste filtro"
-            description="Registre seu primeiro gasto, receita ou transferência neste mês, ou limpe os filtros de banco/busca."
-            actionLabel="Criar primeiro lançamento"
-            onAction={onNewTransaction}
-          />
+          <div className="p-6">
+            <EmptyState
+              title="Nenhum lançamento neste filtro"
+              description="Altere os filtros ou crie um novo lançamento."
+              actionLabel="Novo lançamento"
+              onAction={onNewTransaction}
+            />
+          </div>
         ) : (
-          <div className="flex flex-col">
-            {filtered.map((tx) => {
-              const acc = accById.get(tx.accountId);
-              const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
-              const cat = tx.categoryId ? catById.get(tx.categoryId) : null;
-              const slug = bank?.slug || "carteira";
-              const st = BANK_STYLES[slug] || BANK_STYLES.custom;
-              const isAiHighlight = highlightedAiTxId === tx.id || (tx.aiCreated && !tx.userCorrected);
-
-              return (
-                <button
-                  key={tx.id}
-                  type="button"
-                  onClick={() => onSelectTransaction(tx)}
-                  className={`w-full min-h-[56px] text-left flex items-center justify-between gap-3 px-4 py-3.5 transition-colors duration-150 cursor-pointer hover:bg-folio-elevated ${
-                    isAiHighlight
-                      ? "rounded-xl bg-folio-ia-soft border border-folio-ia animate-ai-row my-1"
-                      : "bg-folio-surface border-b border-folio-line last:border-b-0"
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div
-                      className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
-                      style={{ backgroundColor: st.softVar, color: st.textVar }}
+          <div className="overflow-x-auto rounded-b-2xl">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="text-[11px] uppercase tracking-wider border-b border-folio-line bg-folio-elevated text-folio-muted">
+                  {(["date", "description", "bank", "mode", "amount"] as SortCol[]).map((col) => (
+                    <th
+                      key={col}
+                      onClick={(e) => handleHeaderSort(col, e.shiftKey)}
+                      className={`py-2 px-3 font-semibold cursor-pointer select-none hover:text-folio-text ${
+                        col === "amount" ? "text-right" : ""
+                      }`}
                     >
-                      <ShoppingBag className="w-[18px] h-[18px]" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className={`text-sm font-semibold text-folio-text truncate ${tx.refunded ? "line-through opacity-60" : ""}`}>
-                        {tx.description}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 mt-1 text-xs">
-                        <span className="text-folio-muted tabular-nums">{tx.date.split("-").reverse().join("/")}</span>
-                        {cat && <span className="font-semibold text-folio-text-sec truncate max-w-[160px]">{cat.name}</span>}
-                        <span
-                          className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                          style={{ backgroundColor: st.softVar, color: st.textVar }}
-                        >
-                          {bank ? `${bank.name} · ${acc?.type === "card" ? "Cartão" : tx.isPix ? "Pix" : "Corrente"}` : "Carteira"}
-                        </span>
-                        {tx.installmentTotal && (
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-subtle text-folio-muted">
-                            {tx.installmentNumber}/{tx.installmentTotal}
-                          </span>
+                      <span className={`inline-flex items-center gap-1 ${col === "amount" ? "justify-end" : ""}`}>
+                        {COL_LABELS[col]}
+                        {renderSortIcon(col)}
+                      </span>
+                    </th>
+                  ))}
+                  <th className="py-2 px-3 font-semibold text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-folio-line/70">
+                {groupedRows.map((g1) => (
+                  <Fragment key={g1.key}>
+                    {g1.label && (
+                      <tr className="bg-folio-subtle/80">
+                        <td colSpan={6} className="py-1.5 px-3 text-[11px] font-bold text-folio-text">
+                          {COL_LABELS[sortLevels[0].col]}: {g1.label} ({g1.subGroups.reduce((s, sg) => s + sg.items.length, 0)})
+                        </td>
+                      </tr>
+                    )}
+                    {g1.subGroups.map((g2) => (
+                      <Fragment key={g2.key}>
+                        {g2.label && (
+                          <tr className="bg-folio-elevated/90">
+                            <td colSpan={6} className="py-1 pl-6 pr-3 text-[11px] font-semibold text-folio-muted">
+                              {COL_LABELS[sortLevels[1].col]}: {g2.label} ({g2.items.length})
+                            </td>
+                          </tr>
                         )}
-                        {tx.recurrenceActive && (
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-subtle text-folio-text-sec">
-                            Recorrente
-                          </span>
-                        )}
-                        {tx.refunded && <StatusBadge kind="estornado" />}
-                        {isAiHighlight && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-folio-ia">
-                            <Sparkles className="w-3 h-3" />
-                            Alterado pela IA
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span
-                      className={`text-[15px] font-bold tabular-nums ${
-                        tx.kind === "income"
-                          ? "text-folio-receita"
-                          : tx.kind === "expense"
-                          ? "text-folio-despesa"
-                          : "text-folio-text-sec"
-                      } ${tx.refunded ? "line-through opacity-55" : ""}`}
-                    >
-                      {tx.kind === "income" ? "+ " : tx.kind === "expense" ? "- " : ""}
-                      {formatBRL(tx.amountCents)}
-                    </span>
-                    <ChevronRight className="w-4 h-4 text-folio-muted" />
-                  </div>
-                </button>
-              );
-            })}
+                        {g2.items.map((tx) => {
+                          const acc = accById.get(tx.accountId);
+                          const bank = acc?.bankId ? bankById.get(acc.bankId) : undefined;
+                          const slug: BankSlug | "wallet" = bank ? bank.slug : "wallet";
+                          const colors = BANK_CHIP_STYLE[slug] || BANK_CHIP_STYLE.custom;
+                          const isOF = isOpenFinanceTx(tx);
+                          return (
+                            <tr
+                              key={tx.id}
+                              onClick={() => onSelectTransaction(tx)}
+                              className={`hover:bg-folio-elevated transition-colors duration-150 cursor-pointer ${
+                                tx.refunded ? "opacity-55" : ""
+                              }`}
+                            >
+                              <td className="py-2 px-3 tabular-nums font-semibold text-folio-muted whitespace-nowrap">
+                                {formatShortDate(tx.date)}
+                              </td>
+                              <td className="py-2 px-3 font-semibold text-folio-text">
+                                <span className={tx.refunded ? "line-through" : ""}>{tx.description}</span>
+                                {tx.refunded && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ml-1.5 bg-folio-subtle text-folio-muted">
+                                    Estornado
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1.5 font-semibold text-folio-text-sec">
+                                  <span
+                                    className="w-4 h-4 rounded inline-flex items-center justify-center text-[9px] font-extrabold shrink-0"
+                                    style={{ background: colors.bg, color: colors.text }}
+                                  >
+                                    {bank ? bank.monogram : "CT"}
+                                  </span>
+                                  <span className="truncate max-w-[160px]">{bank ? bank.name : acc?.name || "Carteira"}</span>
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-folio-muted whitespace-nowrap">{getModeLabel(tx)}</td>
+                              <td
+                                className={`py-2 px-3 text-right font-bold tabular-nums whitespace-nowrap ${
+                                  tx.kind === "income"
+                                    ? "text-folio-receita"
+                                    : tx.kind === "expense"
+                                    ? "text-folio-despesa"
+                                    : "text-folio-text-sec"
+                                }`}
+                              >
+                                {tx.kind === "income" ? "+ " : tx.kind === "expense" ? "- " : ""}
+                                {formatBRL(tx.amountCents)}
+                              </td>
+                              <td className="py-1.5 px-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                                {isOF ? (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-folio-subtle text-folio-muted">
+                                    <Lock className="w-2.5 h-2.5" />
+                                    Imutável
+                                  </span>
+                                ) : (
+                                  <div className="inline-flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => onEditTransaction(tx)}
+                                      aria-label={`Editar ${tx.description}`}
+                                      className="p-1 rounded text-folio-text-sec hover:bg-folio-subtle cursor-pointer"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDelete(tx)}
+                                      aria-label={`Apagar ${tx.description}`}
+                                      className="p-1 rounded text-folio-despesa hover:bg-folio-despesa-soft cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </Fragment>
+                    ))}
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
-      </div>
+      </section>
     </div>
   );
 }

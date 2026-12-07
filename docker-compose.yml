@@ -1,34 +1,43 @@
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-folio}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB:-folio}
-    volumes:
-      - folio_pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-folio}"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
   folio:
     build: .
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     ports:
-      - "${PORT:-3001}:3001"
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - ${FOLIO_DATA_DIR:-./data}:/data
     environment:
+      NODE_ENV: production
       PORT: 3001
       HOST: 0.0.0.0
-      DATABASE_URL: ${DATABASE_URL}
+      DATABASE_URL: sqlite:/data/folio.sqlite
       JWT_SECRET: ${JWT_SECRET}
-      CORS_ORIGIN: ${CORS_ORIGIN:-*}
-      SEED_DEMO: ${SEED_DEMO:-true}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
+      SEED_DEMO: ${SEED_DEMO:-false}
+      TRUST_PROXY: "true"
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://136-248-95-41.sslip.io,http://tauri.localhost,https://tauri.localhost}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      folio:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      FOLIO_DOMAIN: ${FOLIO_DOMAIN:-136-248-95-41.sslip.io}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
 
 volumes:
-  folio_pgdata:
+  caddy_data:
+  caddy_config:

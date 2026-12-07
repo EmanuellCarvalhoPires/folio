@@ -1,8 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type { User } from "@folio/shared";
-import { api, getStoredToken, setStoredToken, type BookWithStats, type OverviewResponse } from "../api/client";
+import { api, cloudTransport, getStoredToken, setStoredToken, type BookWithStats, type OverviewResponse } from "../api/client";
 
-export type RouteId = "mes" | "faturas" | "contas" | "reservas" | "categorias" | "log-ia" | "configuracoes" | "livros";
+export type RouteId = "mes" | "contas" | "banco" | "reservas" | "categorias" | "log-ia" | "configuracoes" | "livros";
+
+interface NavEntry {
+  route: RouteId;
+  bankId: string | null;
+}
 
 export interface ToastMessage {
   id: string;
@@ -18,6 +23,12 @@ interface AppContextValue {
   offline: boolean;
   route: RouteId;
   setRoute: (r: RouteId) => void;
+  activeBankId: string | null;
+  openBankDetail: (bankId: string) => void;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  goBack: () => void;
+  goForward: () => void;
   books: BookWithStats[];
   activeBookId: string;
   setActiveBookId: (id: string) => void;
@@ -56,7 +67,96 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [offline, setOffline] = useState(!navigator.onLine);
-  const [route, setRoute] = useState<RouteId>("mes");
+  const [navState, setNavState] = useState<{ stack: NavEntry[]; index: number }>({
+    stack: [{ route: "mes", bankId: null }],
+    index: 0,
+  });
+  const currentNav = navState.stack[navState.index] || { route: "mes" as RouteId, bankId: null };
+  const route = currentNav.route;
+  const activeBankId = currentNav.bankId;
+  const canGoBack = navState.index > 0;
+  const canGoForward = navState.index < navState.stack.length - 1;
+
+  const pushNav = useCallback((entry: NavEntry) => {
+    setNavState((prev) => {
+      const curr = prev.stack[prev.index];
+      if (curr && curr.route === entry.route && curr.bankId === entry.bankId) return prev;
+      const nextStack = [...prev.stack.slice(0, prev.index + 1), entry];
+      const nextIdx = nextStack.length - 1;
+      try {
+        window.history.pushState({ folioNavIdx: nextIdx }, "");
+      } catch {
+        /* ignore */
+      }
+      return { stack: nextStack, index: nextIdx };
+    });
+  }, []);
+
+  const setRoute = useCallback((r: RouteId) => {
+    pushNav({ route: r, bankId: r === "banco" ? activeBankId : null });
+  }, [pushNav, activeBankId]);
+
+  const openBankDetail = useCallback((bankId: string) => {
+    pushNav({ route: "banco", bankId });
+  }, [pushNav]);
+
+  const goBack = useCallback(() => {
+    setNavState((prev) => {
+      if (prev.index <= 0) return prev;
+      return { ...prev, index: prev.index - 1 };
+    });
+  }, []);
+
+  const goForward = useCallback(() => {
+    setNavState((prev) => {
+      if (prev.index >= prev.stack.length - 1) return prev;
+      return { ...prev, index: prev.index + 1 };
+    });
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.history.replaceState({ folioNavIdx: 0 }, "");
+    } catch {
+      /* ignore */
+    }
+    const onPopState = (e: PopStateEvent) => {
+      const idx = typeof e.state?.folioNavIdx === "number" ? e.state.folioNavIdx : null;
+      setNavState((prev) => {
+        if (idx !== null && idx >= 0 && idx < prev.stack.length) {
+          return { ...prev, index: idx };
+        }
+        if (prev.index > 0) return { ...prev, index: prev.index - 1 };
+        return prev;
+      });
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        goBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        goForward();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        goBack();
+      } else if (e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        goForward();
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [goBack, goForward]);
   const [books, setBooks] = useState<BookWithStats[]>([]);
   const [activeBookId, setActiveBookId] = useState<string>("");
   const [year, setYear] = useState<number>(2026);
@@ -140,46 +240,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [user, activeBookId, year, month, refresh]);
 
-  // SSE para animação da IA no Windows (200ms ease-out na linha alterada)
+  // SSE para animação da IA no Windows (200ms ease-out na linha alterada) com reconexão automática
   useEffect(() => {
     if (!user) return;
     const controller = new AbortController();
-    const token = getStoredToken();
-    void (async () => {
-      try {
-        const res = await fetch(api.eventsUrl(), {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          signal: controller.signal,
-        });
-        if (!res.ok || !res.body) return;
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const chunks = buffer.split("\n\n");
-          buffer = chunks.pop() || "";
-          for (const chunk of chunks) {
-            if (!chunk.includes("event: ai")) continue;
-            const dataLine = chunk.split("\n").find((line) => line.startsWith("data: "));
-            if (!dataLine) continue;
-            const data = JSON.parse(dataLine.slice(6));
-            if (data.bookId === activeBookId) {
-              refresh();
-              if (data.transactionId) {
-                setHighlightedAiTxId(data.transactionId);
-                setTimeout(() => setHighlightedAiTxId(null), 2600);
-              }
-            }
-            showToast({ text: `Grok Bot: ${data.summary}`, tone: "info" });
+    cloudTransport.openEventStream({
+      signal: controller.signal,
+      onEvent: (data) => {
+        if (data.bookId === activeBookId) {
+          refresh();
+          if (data.transactionId) {
+            setHighlightedAiTxId(data.transactionId);
+            setTimeout(() => setHighlightedAiTxId(null), 2600);
           }
         }
-      } catch {
-        /* SSE opcional */
-      }
-    })();
+        showToast({ text: `Grok Bot: ${data.summary}`, tone: "info" });
+      },
+    });
     return () => controller.abort();
   }, [user, activeBookId, refresh, showToast]);
 
@@ -220,13 +297,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setBooks([]);
     setOverview(null);
     setActiveBookId("");
-    setRoute("mes");
+    setNavState({ stack: [{ route: "mes", bankId: null }], index: 0 });
   }, []);
 
   return (
     <AppContext.Provider
       value={{
-        user, authLoading, offline, route, setRoute, books, activeBookId, setActiveBookId,
+        user, authLoading, offline, route, setRoute, activeBankId, openBankDetail,
+        canGoBack, canGoForward, goBack, goForward,
+        books, activeBookId, setActiveBookId,
         year, setYear, month, setMonth, overview, loadingOverview, overviewError,
         refresh, refreshBooks, theme, setTheme, login, register, logout,
         toast, showToast, dismissToast, highlightedAiTxId, activeBankFilter, setActiveBankFilter,

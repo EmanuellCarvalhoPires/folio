@@ -12,6 +12,7 @@ import {
   Moon,
   Plus,
   RotateCcw,
+  Server,
   Sparkles,
   Sun,
   Tag,
@@ -19,7 +20,8 @@ import {
   X,
 } from "lucide-react";
 import { formatBRL, type AiLogEntry, type McpTokenInfo } from "@folio/shared";
-import { api } from "../api/client";
+import { api, cloudTransport } from "../api/client";
+import type { HealthCheckResult } from "../api/cloudTransport";
 import { useApp } from "../context/AppContext";
 import { ConfirmDeleteModal } from "../components/Modals";
 import { EmptyState } from "../components/States";
@@ -52,7 +54,6 @@ export function LivrosScreen() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-folio-text">Livros</h1>
-        <p className="text-xs text-folio-muted mt-0.5">Cada Livro é um conjunto isolado de bancos, contas, lançamentos, categorias e reservas.</p>
       </div>
 
       {books.length === 0 ? (
@@ -196,7 +197,6 @@ export function CategoriasScreen() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-folio-text">Categorias e Etiquetas</h1>
-          <p className="text-xs text-folio-muted mt-0.5">Agrupe lançamentos do livro {overview.book.name} com categorias estruturadas e etiquetas livres.</p>
         </div>
         <button
           type="button"
@@ -338,10 +338,7 @@ export function LogIaScreen() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-folio-text">Log da IA (Grok Bot)</h1>
-        <p className="text-xs text-folio-muted mt-0.5">
-          Uma entrada por chamada do MCP. O que você faz manualmente na tela não entra aqui. Chamadas sem correção humana podem ser desfeitas com 1 clique.
-        </p>
+        <h1 className="text-2xl font-bold tracking-tight text-folio-text">Log da IA</h1>
       </div>
 
       {loading ? (
@@ -415,6 +412,11 @@ export function ConfigScreen() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [newLabel, setNewLabel] = useState("Grok Bot · Nuvem");
   const [newPassword, setNewPassword] = useState("");
+  const [newRecoveryKey, setNewRecoveryKey] = useState<string | null>(null);
+  const [serverUrlInput, setServerUrlInput] = useState(cloudTransport.getServerUrl());
+  const [mcpUrl, setMcpUrl] = useState(cloudTransport.getMcpUrl());
+  const [testingConn, setTestingConn] = useState(false);
+  const [healthResult, setHealthResult] = useState<HealthCheckResult | null>(null);
 
   const loadTokens = async () => {
     const res = await api.getMcpTokens();
@@ -435,14 +437,12 @@ export function ConfigScreen() {
     <div className="space-y-6 max-w-4xl">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-folio-text">Configurações</h1>
-        <p className="text-xs text-folio-muted mt-0.5">Aparência, integração MCP do Grok Bot na nuvem e segurança da conta.</p>
       </div>
 
       {/* Aparência */}
       <section className="bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4">
         <div>
           <h2 className="text-sm font-bold text-folio-text">Aparência</h2>
-          <p className="text-xs text-folio-muted">Uma identidade visual, em modo claro e escuro (sem seletor de paletas).</p>
         </div>
         <div className="grid grid-cols-3 gap-3">
           {([
@@ -471,6 +471,75 @@ export function ConfigScreen() {
         </div>
       </section>
 
+      {/* Servidor da nuvem (URL editável em runtime) */}
+      <section className="bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4">
+        <h2 className="text-sm font-bold text-folio-text flex items-center gap-2">
+          <Server className="w-4 h-4 text-folio-accent-text" />
+          Servidor na nuvem
+        </h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="url"
+            value={serverUrlInput}
+            onChange={(e) => setServerUrlInput(e.target.value)}
+            placeholder="https://136-248-95-41.sslip.io"
+            className="flex-1 min-w-[240px] h-10 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs font-mono text-folio-text"
+          />
+          <button
+            type="button"
+            disabled={testingConn}
+            onClick={async () => {
+              setTestingConn(true);
+              setHealthResult(null);
+              const res = await cloudTransport.testConnection(serverUrlInput);
+              setHealthResult(res);
+              setTestingConn(false);
+            }}
+            className="folio-btn min-h-10 px-3.5 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs"
+          >
+            {testingConn ? "Testando..." : "Testar conexão"}
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const saved = cloudTransport.setServerUrl(serverUrlInput);
+                setServerUrlInput(saved);
+                setMcpUrl(cloudTransport.getMcpUrl());
+                const res = await cloudTransport.testConnection();
+                setHealthResult(res);
+                showToast({ text: "Endereço do servidor atualizado" });
+              } catch (err) {
+                showToast({ text: (err as Error).message, tone: "error" });
+              }
+            }}
+            className="folio-btn min-h-10 px-4 py-2 bg-folio-accent text-folio-on-accent text-xs"
+          >
+            Salvar servidor
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const def = cloudTransport.resetServerUrl();
+              setServerUrlInput(def);
+              setMcpUrl(cloudTransport.getMcpUrl());
+              setHealthResult(null);
+              showToast({ text: "Servidor restaurado para o padrão" });
+            }}
+            className="min-h-10 px-3 text-xs font-semibold text-folio-muted hover:text-folio-text cursor-pointer"
+          >
+            Restaurar padrão
+          </button>
+        </div>
+        {healthResult && (
+          <div className={`text-xs font-semibold ${healthResult.ok ? "text-folio-receita" : "text-folio-despesa"}`}>
+            {healthResult.ok
+              ? `Servidor respondendo (${healthResult.latencyMs} ms · ${healthResult.dbDriver})`
+              : healthResult.error}
+          </div>
+        )}
+      </section>
+
       {/* Token MCP do Grok Bot (ADR-0001) */}
       <section className="bg-folio-surface border border-folio-line rounded-2xl p-6 space-y-4">
         <div className="flex items-start justify-between gap-3">
@@ -480,7 +549,7 @@ export function ConfigScreen() {
               Token do MCP (Grok Bot na nuvem)
             </h2>
             <p className="text-xs text-folio-muted mt-0.5">
-              Endpoint: <code className="text-folio-text font-semibold">{window.location.origin}/mcp</code> · Envie em <code className="text-folio-text">Authorization: Bearer &lt;token&gt;</code>.
+              Endpoint: <code className="text-folio-text font-semibold">{mcpUrl}</code> · Envie em <code className="text-folio-text">Authorization: Bearer &lt;token&gt;</code>.
             </p>
           </div>
         </div>
@@ -539,7 +608,7 @@ export function ConfigScreen() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => handleCopy(`${window.location.origin}/mcp`, t.id)}
+                  onClick={() => handleCopy(mcpUrl, t.id)}
                   className="folio-btn min-h-8 px-3 py-1.5 bg-folio-elevated border border-folio-line-strong text-folio-text-sec text-xs"
                 >
                   {copiedId === t.id ? <Check className="w-3.5 h-3.5 text-folio-receita" /> : <Copy className="w-3.5 h-3.5" />}
@@ -583,11 +652,43 @@ export function ConfigScreen() {
           >
             Atualizar senha
           </button>
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await api.rotateRecoveryKey();
+              setNewRecoveryKey(res.recoveryKey);
+              showToast({ text: "Nova chave de recuperação gerada" });
+            }}
+            className="folio-btn px-4 py-2.5 bg-folio-elevated border border-folio-line-strong text-folio-text text-xs"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            Gerar nova chave de recuperação
+          </button>
           <button type="button" onClick={logout} className="folio-btn px-4 py-2.5 bg-folio-despesa-soft text-folio-despesa text-xs">
             <LogOut className="w-3.5 h-3.5" />
             Sair da conta
           </button>
         </div>
+        {newRecoveryKey && (
+          <div className="p-4 rounded-xl bg-folio-accent-soft border border-folio-accent/40 space-y-2">
+            <div className="text-xs font-bold text-folio-accent-text">
+              Nova chave de recuperação — copie e guarde em local seguro (não será exibida novamente):
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="flex-1 min-w-[200px] px-3 py-2 rounded-lg bg-folio-surface border border-folio-line text-xs font-mono text-folio-text overflow-x-auto">
+                {newRecoveryKey}
+              </code>
+              <button
+                type="button"
+                onClick={() => handleCopy(newRecoveryKey, "recovery")}
+                className="folio-btn min-h-8 px-4 py-2 bg-folio-accent text-folio-on-accent text-xs"
+              >
+                {copiedId === "recovery" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedId === "recovery" ? "Copiada!" : "Copiar chave"}</span>
+              </button>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

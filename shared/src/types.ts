@@ -4,6 +4,20 @@ export type AccountType = "checking" | "card" | "wallet";
 export type TransactionKind = "income" | "expense" | "transfer";
 export type InvoiceStatus = "open" | "paid" | "overdue";
 export type ReserveMode = "comum" | "turbo";
+export type InvestmentType = "cdb" | "tesouro" | "lci_lca" | "acoes" | "fiis" | "fundos" | "cripto" | "outros";
+export type TransactionSource = "manual" | "ai" | "open_finance";
+
+export interface Investment {
+  id: string;
+  bookId: string;
+  bankId: string;
+  name: string;
+  type: InvestmentType;
+  appliedCents: number;
+  currentCents: number;
+  yieldInfo?: string | null;
+  createdAt: string;
+}
 
 export interface User {
   id: string;
@@ -85,6 +99,8 @@ export interface Transaction {
   aiCreated: boolean;
   aiModifiedAt?: string | null;
   userCorrected: boolean; // ADR-0005: após correção humana (ou estorno), IA precisa de sim no chat
+  source?: TransactionSource; // manual | ai | open_finance (ADR-0005 + ADR-0007)
+  externalId?: string | null; // deduplicação idempotente para Open Finance (Fase 2)
   createdAt: string;
 }
 

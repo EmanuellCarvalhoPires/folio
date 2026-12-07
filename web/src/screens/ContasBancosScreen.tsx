@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { CreditCard, Landmark, Pencil, Plus, RotateCw, TriangleAlert, Wallet, X } from "lucide-react";
+import { ArrowUpRight, CreditCard, Landmark, Pencil, Plus, RotateCw, TriangleAlert, Wallet, X } from "lucide-react";
 import { formatBRL, type Account, type BankSlug } from "@folio/shared";
 import { api } from "../api/client";
 import { useApp } from "../context/AppContext";
@@ -7,7 +7,7 @@ import { BANK_STYLES, BankCard } from "../components/BankCard";
 import { StatusBadge } from "../components/StatusBadge";
 
 export function ContasBancosScreen() {
-  const { overview, activeBookId, refresh, setRoute, showToast } = useApp();
+  const { overview, activeBookId, refresh, setRoute, openBankDetail, showToast } = useApp();
   const [selectedCardId, setSelectedCardId] = useState<string>("");
   const [flippedCardId, setFlippedCardId] = useState<string | null>(null);
   const [showNewBank, setShowNewBank] = useState(false);
@@ -35,10 +35,7 @@ export function ContasBancosScreen() {
       {/* Cabeçalho fiel ao contas-bancos · v2 aprovado */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-folio-text">Contas e Bancos</h1>
-          <p className="text-xs text-folio-muted mt-0.5">
-            {banks.length} bancos principais · {accounts.filter((a) => a.type !== "wallet").length} contas ativas · 1 carteira em espécie
-          </p>
+          <h1 className="text-2xl font-bold tracking-tight text-folio-text">Bancos</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
@@ -79,10 +76,7 @@ export function ContasBancosScreen() {
       {cards.length > 0 && (
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold text-folio-text">Cartões dos bancos principais</h2>
-              <span className="text-xs text-folio-muted">Clique para focar · Duplo clique para virar o cartão</span>
-            </div>
+            <h2 className="text-sm font-bold text-folio-text">Cartões</h2>
             {activeCard && activeCardBank && (
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold" style={{ color: (BANK_STYLES[activeCardBank.slug] || BANK_STYLES.custom).textVar }}>
                 <span
@@ -117,7 +111,7 @@ export function ContasBancosScreen() {
                   flipped={flippedCardId === card.id}
                   onSelect={() => setSelectedCardId(card.id)}
                   onDoubleClick={() => setFlippedCardId((curr) => (curr === card.id ? null : card.id))}
-                  onOpenInvoice={() => setRoute("faturas")}
+                  onOpenInvoice={() => (bank ? openBankDetail(bank.id) : undefined)}
                 />
               );
             })}
@@ -145,7 +139,7 @@ export function ContasBancosScreen() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setRoute("faturas")}
+                  onClick={() => openBankDetail(activeCardBank.id)}
                   className="folio-btn min-h-[28px] px-3 py-1.5 bg-folio-accent-soft text-folio-accent-text text-xs"
                 >
                   <CreditCard className="w-3.5 h-3.5" />
@@ -179,11 +173,8 @@ export function ContasBancosScreen() {
       {/* Seção 2: Bancos separados por instituição (Grid 2×2) */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-bold text-folio-text">Bancos separados por instituição</h2>
-            <p className="text-xs text-folio-muted">Conta corrente, cartão e reservas organizados por banco</p>
-          </div>
-          <span className="text-xs font-semibold text-folio-muted">{banks.length} bancos configurados</span>
+          <h2 className="text-sm font-bold text-folio-text">Bancos</h2>
+          <span className="text-xs font-semibold text-folio-muted">{banks.length} bancos</span>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -198,7 +189,16 @@ export function ContasBancosScreen() {
             return (
               <div
                 key={bank.id}
-                className="bg-folio-surface rounded-2xl p-5 space-y-3.5 border transition-colors duration-150"
+                onClick={() => openBankDetail(bank.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    openBankDetail(bank.id);
+                  }
+                }}
+                className="bg-folio-surface rounded-2xl p-5 space-y-3.5 border transition duration-150 cursor-pointer hover:border-folio-accent"
                 style={{
                   borderColor: isNeg ? "var(--folio-aviso)" : "var(--folio-line)",
                   borderWidth: isNeg ? 1.5 : 1,
@@ -228,7 +228,7 @@ export function ContasBancosScreen() {
                 </div>
 
                 {/* Linhas internas do banco */}
-                <div className="space-y-2">
+                <div className="space-y-2" onClick={(e) => e.stopPropagation()}>
                   {cc && (
                     <button
                       type="button"
@@ -261,7 +261,7 @@ export function ContasBancosScreen() {
                         type="button"
                         onClick={() => {
                           setSelectedCardId(c.id);
-                          setRoute("faturas");
+                          openBankDetail(bank.id);
                         }}
                         className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-folio-elevated border border-folio-line hover:border-folio-line-strong text-left cursor-pointer transition-colors duration-150"
                       >
@@ -279,7 +279,7 @@ export function ContasBancosScreen() {
                 </div>
 
                 {/* Rodapé contextual do banco */}
-                <div className="flex items-center justify-between pt-1 gap-2">
+                <div className="flex items-center justify-between pt-1 gap-2" onClick={(e) => e.stopPropagation()}>
                   {isNeg && bankReserves.length > 0 ? (
                     <button
                       type="button"

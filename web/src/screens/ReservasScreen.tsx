@@ -270,7 +270,6 @@ export function ReservasScreen() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-folio-text">Reservas</h1>
-          <p className="text-xs text-folio-muted mt-0.5">Dinheiro separado da conta corrente · Rendimento bruto estimado (sem IR e sem IOF)</p>
         </div>
         <button
           type="button"

@@ -9,15 +9,15 @@ interface Slice {
 }
 
 export function DonutChart({ slices, totalCents, compact = false }: { slices: Slice[]; totalCents: number; compact?: boolean }) {
-  const size = compact ? 104 : 116;
-  const strokeWidth = compact ? 14 : 16;
+  const size = compact ? 100 : 116;
+  const strokeWidth = compact ? 9 : 16;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
 
   let accOffset = 0;
 
   return (
-    <div className="flex items-center gap-5 w-full">
+    <div className={`flex items-center w-full min-w-0 ${compact ? "gap-2.5" : "gap-5"}`}>
       <div className="relative shrink-0" style={{ width: size, height: size }}>
         <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90">
           <circle
@@ -52,11 +52,11 @@ export function DonutChart({ slices, totalCents, compact = false }: { slices: Sl
             })}
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-2">
-          <span className="text-[10px] font-semibold text-folio-muted uppercase tracking-wide">
+          <span className="text-[9px] font-semibold text-folio-muted uppercase tracking-wide">
             {totalCents > 0 ? `${slices.length} cat.` : "Sem gastos"}
           </span>
           {totalCents > 0 && (
-            <span className="text-[11px] font-bold text-folio-text tabular-nums leading-tight mt-0.5">
+            <span className={`font-bold text-folio-text tabular-nums leading-tight mt-0.5 whitespace-nowrap ${compact ? "text-[10px]" : "text-[11px]"}`}>
               {formatBRL(totalCents)}
             </span>
           )}
@@ -64,19 +64,19 @@ export function DonutChart({ slices, totalCents, compact = false }: { slices: Sl
       </div>
 
       <div className="flex-1 min-w-0 space-y-1.5">
-        <div className="text-xs font-semibold text-folio-muted mb-1">Distribuição por categoria</div>
+        <div className="text-xs font-semibold text-folio-muted mb-1 truncate">{compact ? "Por categoria" : "Distribuição por categoria"}</div>
         {slices.length === 0 ? (
           <div className="text-xs text-folio-muted">Nenhuma despesa registrada neste mês.</div>
         ) : (
           slices.slice(0, compact ? 3 : 4).map((s) => (
-            <div key={s.categoryId} className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: s.color }} />
+            <div key={s.categoryId} title={`${s.name}: ${formatBRL(s.totalCents)} (${s.pct}%)`} className="flex items-center justify-between gap-2 text-xs min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: s.color }} />
                 <span className="text-folio-text font-medium truncate">{s.name}</span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
-                <span className="font-semibold text-folio-text">{formatBRL(s.totalCents)}</span>
-                <span className="text-folio-muted text-[11px]">{s.pct}%</span>
+                {!compact && <span className="font-semibold text-folio-text">{formatBRL(s.totalCents)}</span>}
+                <span className="text-folio-muted text-[11px] font-semibold">{s.pct}%</span>
               </div>
             </div>
           ))

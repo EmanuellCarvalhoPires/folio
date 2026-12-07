@@ -1,6 +1,5 @@
 import {
   ChevronsUpDown,
-  CreditCard,
   Download,
   Landmark,
   LayoutDashboard,
@@ -15,9 +14,8 @@ import {
 import { useApp, type RouteId } from "../context/AppContext";
 
 const NAV_ITEMS: { id: RouteId; label: string; Icon: typeof LayoutDashboard }[] = [
-  { id: "mes", label: "Mês", Icon: LayoutDashboard },
-  { id: "faturas", label: "Faturas", Icon: CreditCard },
-  { id: "contas", label: "Contas e Bancos", Icon: Landmark },
+  { id: "mes", label: "Visão Consolidada", Icon: LayoutDashboard },
+  { id: "contas", label: "Bancos", Icon: Landmark },
   { id: "reservas", label: "Reservas", Icon: PiggyBank },
   { id: "categorias", label: "Categorias", Icon: Tags },
   { id: "log-ia", label: "Log da IA", Icon: Sparkles },
@@ -80,7 +78,7 @@ export function Sidebar({ onOpenExport }: { onOpenExport: () => void }) {
         {/* Menu Principal */}
         <nav className="space-y-1" aria-label="Navegação principal">
           {NAV_ITEMS.map(({ id, label, Icon }) => {
-            const active = route === id;
+            const active = route === id || (id === "contas" && route === "banco");
             return (
               <button
                 key={id}
@@ -94,7 +92,7 @@ export function Sidebar({ onOpenExport }: { onOpenExport: () => void }) {
                 }`}
               >
                 <Icon className="w-[17px] h-[17px] shrink-0" />
-                <span>{label}</span>
+                <span className="truncate">{label}</span>
               </button>
             );
           })}

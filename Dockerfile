@@ -12,6 +12,7 @@ COPY shared ./shared
 COPY server ./server
 COPY web ./web
 
+ENV NODE_OPTIONS=--max-old-space-size=512
 RUN npm run build
 
 FROM node:24-alpine AS runner
@@ -30,6 +31,8 @@ RUN npm ci --omit=dev --no-audit --no-fund
 COPY --from=builder /app/shared/dist ./shared/dist
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/web/dist ./web/dist
+
+RUN mkdir -p /data
 
 EXPOSE 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

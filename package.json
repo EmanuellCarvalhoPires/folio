@@ -13,7 +13,7 @@
     "dev:web": "npm --workspace=web run dev",
     "build": "npm --workspace=shared run build && npm --workspace=web run build && npm --workspace=server run build",
     "start": "node server/dist/index.js",
-    "test": "npm --workspace=shared run test && npm --workspace=server run test",
+    "test": "npm --workspace=shared run test && npm --workspace=server run test && npx tsx --test web/src/api/cloudTransport.test.ts",
     "typecheck": "npm --workspace=shared run typecheck && npm --workspace=server run typecheck && npm --workspace=web run typecheck"
   },
   "devDependencies": {
