@@ -227,6 +227,20 @@ test("MCP Streamable HTTP: handshake completo, ping, GET/DELETE /mcp e accountNa
   });
   assert.equal(delRes.statusCode, 204);
 
+  // Preflight CORS libera PATCH e DELETE (essencial para Tauri WebView2 e clientes MCP)
+  const corsPre = await app.inject({
+    method: "OPTIONS",
+    url: "/mcp",
+    headers: {
+      origin: "http://tauri.localhost",
+      "access-control-request-method": "DELETE",
+    },
+  });
+  assert.equal(corsPre.statusCode, 204);
+  const allowMethods = String(corsPre.headers["access-control-allow-methods"] || "");
+  assert.match(allowMethods, /DELETE/);
+  assert.match(allowMethods, /PATCH/);
+
   await app.close();
 });
 

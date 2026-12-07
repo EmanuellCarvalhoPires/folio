@@ -32,6 +32,8 @@ export async function createApp(
   await app.register(cors, {
     origin: config.corsOrigins,
     credentials: true,
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "Mcp-Session-Id", "Accept"],
     exposedHeaders: ["Mcp-Session-Id"],
   });
 
