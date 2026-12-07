@@ -145,7 +145,69 @@ async function main() {
       return;
     }
 
-    console.error("Comandos disponíveis: create-user | reset-password | rotate-recovery-key");
+    if (command === "recalculate-balances") {
+      const email = String(flags.email || "").trim().toLowerCase();
+      const bookName = typeof flags.book === "string" ? flags.book.trim() : "";
+      const asOf = typeof flags["as-of"] === "string" ? flags["as-of"].trim() : new Date().toISOString().slice(0, 10);
+      if (!email) {
+        console.error("Uso: cli-admin recalculate-balances --email <email> [--book Pessoal] [--as-of YYYY-MM-DD]");
+        process.exit(1);
+      }
+      const user = await db.get<{ id: string }>("SELECT id FROM users WHERE lower(email) = lower($1)", [email]);
+      if (!user) throw new Error(`Usuário ${email} não encontrado.`);
+
+      const books = bookName
+        ? await db.query<{ id: string; name: string }>(
+            "SELECT id, name FROM books WHERE user_id = $1 AND lower(name) = lower($2)",
+            [user.id, bookName]
+          )
+        : await db.query<{ id: string; name: string }>("SELECT id, name FROM books WHERE user_id = $1", [user.id]);
+
+      const report: Record<string, { name: string; balanceBRL: number }[]> = {};
+      await db.withTransaction(async (tx) => {
+        for (const b of books) {
+          const accounts = await tx.query<{ id: string; bank_id: string | null; name: string; type: string }>(
+            "SELECT id, bank_id, name, type FROM accounts WHERE book_id = $1 ORDER BY created_at ASC",
+            [b.id]
+          );
+          const checkingByBank = new Map<string, string>();
+          const totals = new Map<string, number>();
+          for (const a of accounts) {
+            if (a.type === "checking" || a.type === "wallet") {
+              totals.set(a.id, 0);
+              if (a.type === "checking" && a.bank_id && !checkingByBank.has(a.bank_id)) {
+                checkingByBank.set(a.bank_id, a.id);
+              }
+            }
+          }
+          const accById = new Map(accounts.map((a) => [a.id, a]));
+          const txs = await tx.query<{ account_id: string; kind: string; amount_cents: number; date: string; refunded: number }>(
+            "SELECT account_id, kind, amount_cents, date, refunded FROM transactions WHERE book_id = $1 AND kind IN ('income', 'expense') AND refunded = 0 AND date <= $2",
+            [b.id, asOf]
+          );
+          for (const t of txs) {
+            const acc = accById.get(t.account_id);
+            if (!acc) continue;
+            const targetId = acc.type === "card" ? (acc.bank_id ? checkingByBank.get(acc.bank_id) : undefined) : acc.id;
+            if (!targetId || !totals.has(targetId)) continue;
+            const delta = t.kind === "income" ? Number(t.amount_cents) : -Number(t.amount_cents);
+            totals.set(targetId, (totals.get(targetId) ?? 0) + delta);
+          }
+          report[b.name] = [];
+          for (const [accId, cents] of totals.entries()) {
+            const acc = accById.get(accId)!;
+            const safeCents = acc.type === "wallet" ? Math.max(0, cents) : cents;
+            await tx.run("UPDATE accounts SET balance_cents = $1 WHERE id = $2", [safeCents, accId]);
+            report[b.name].push({ name: acc.name, balanceBRL: Number((safeCents / 100).toFixed(2)) });
+          }
+        }
+      });
+
+      console.log(JSON.stringify({ ok: true, asOf, balances: report }, null, 2));
+      return;
+    }
+
+    console.error("Comandos disponíveis: create-user | reset-password | rotate-recovery-key | recalculate-balances");
     process.exit(1);
   } finally {
     await db.close();

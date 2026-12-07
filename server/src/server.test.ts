@@ -687,3 +687,88 @@ test("MCP ADR-0005: criar livro, banco, conta, cartão, categoria, etiqueta, res
 
   await app.close();
 });
+
+test("Saldo real: gasto no cartão subtrai da Conta corrente do mesmo banco, estorno devolve e lançamentos futuros não alteram saldo atual", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  const { app, db } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+  });
+
+  const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: DEMO_EMAIL, password: demoPassword } });
+  const jwt = login.json().token as string;
+
+  const beforeNu = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+
+  // 1. Gasto no Cartão Nubank hoje (ou passado) subtrai da Conta corrente Nubank
+  const createCardTx = await app.inject({
+    method: "POST",
+    url: "/api/books/book_pessoal/transactions",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      accountId: "acc_nu_card",
+      kind: "expense",
+      description: "Compra no Cartão",
+      amountCents: 15000,
+      date: "2026-12-01",
+    },
+  });
+  assert.equal(createCardTx.statusCode, 201);
+  const cardTxId = createCardTx.json().transaction.id as string;
+  const afterCard = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  assert.equal(afterCard!.balance_cents, beforeNu!.balance_cents - 15000);
+
+  // 2. Estorno no Cartão devolve o valor para a Conta corrente Nubank
+  const refundRes = await app.inject({
+    method: "POST",
+    url: `/api/books/book_pessoal/transactions/${cardTxId}/refund`,
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  assert.equal(refundRes.statusCode, 200);
+  const afterRefund = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  assert.equal(afterRefund!.balance_cents, beforeNu!.balance_cents);
+
+  // 3. Apagar lançamento já estornado NÃO devolve em dobro
+  const delRefunded = await app.inject({
+    method: "DELETE",
+    url: `/api/books/book_pessoal/transactions/${cardTxId}`,
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  assert.equal(delRefunded.statusCode, 200);
+  const afterDelRefunded = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  assert.equal(afterDelRefunded!.balance_cents, beforeNu!.balance_cents);
+
+  // 4. Receita futura (2027) e despesa futura no cartão (2027) NÃO alteram o saldo atual
+  const futureInc = await app.inject({
+    method: "POST",
+    url: "/api/books/book_pessoal/transactions",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      accountId: "acc_nu_cc",
+      kind: "income",
+      description: "Salário Futuro 2027",
+      amountCents: 225080,
+      date: "2027-06-01",
+    },
+  });
+  assert.equal(futureInc.statusCode, 201);
+  const futureCard = await app.inject({
+    method: "POST",
+    url: "/api/books/book_pessoal/transactions",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      accountId: "acc_nu_card",
+      kind: "expense",
+      description: "Parcela Futura 2027",
+      amountCents: 50000,
+      date: "2027-06-10",
+    },
+  });
+  assert.equal(futureCard.statusCode, 201);
+  const afterFutures = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  assert.equal(afterFutures!.balance_cents, beforeNu!.balance_cents);
+
+  await app.close();
+});

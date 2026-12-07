@@ -219,15 +219,28 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
     if (!row) throw new LedgerError("Categoria não encontrada neste livro.", 404);
   }
 
+  function isRealized(dateIso: string): boolean {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    return dateIso.slice(0, 10) <= todayIso;
+  }
+
   async function applyBalanceDelta(exec: DbExecutor, accountId: string, deltaCents: number): Promise<void> {
     if (deltaCents === 0) return;
-    const acc = await exec.get<Record<string, unknown>>("SELECT * FROM accounts WHERE id = $1", [accountId]);
-    if (!acc || acc.type === "card") return;
+    let acc = await exec.get<Record<string, unknown>>("SELECT * FROM accounts WHERE id = $1", [accountId]);
+    if (!acc) return;
+    if (acc.type === "card") {
+      if (!acc.bank_id) return;
+      acc = await exec.get<Record<string, unknown>>(
+        "SELECT * FROM accounts WHERE book_id = $1 AND bank_id = $2 AND type = 'checking' ORDER BY created_at ASC LIMIT 1",
+        [acc.book_id, acc.bank_id]
+      );
+      if (!acc) return;
+    }
     const next = Number(acc.balance_cents) + deltaCents;
     if (acc.type === "wallet" && next < 0) {
       throw new LedgerError("A Carteira (dinheiro vivo) não pode ficar com saldo negativo.", 400);
     }
-    await exec.run("UPDATE accounts SET balance_cents = $1 WHERE id = $2", [next, accountId]);
+    await exec.run("UPDATE accounts SET balance_cents = $1 WHERE id = $2", [next, String(acc.id)]);
   }
 
   async function buildInvoices(exec: DbExecutor, bookId: string, cycleKey: string): Promise<InvoiceCycle[]> {
@@ -799,7 +812,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
           for (let i = 1; i <= installments; i++) {
             const id = newId("tx");
             const dt = addMonthsIso(input.date, i - 1);
-            if (i === 1) {
+            if (isRealized(dt)) {
               await applyBalanceDelta(tx, input.accountId, input.kind === "income" ? perPart : -perPart);
             }
             await tx.run(
@@ -815,7 +828,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
           for (let i = 0; i < 12; i++) {
             const id = newId("tx");
             const dt = addMonthsIso(input.date, i);
-            if (i === 0) {
+            if (isRealized(dt)) {
               await applyBalanceDelta(tx, input.accountId, input.kind === "income" ? input.amountCents : -input.amountCents);
             }
             await tx.run(
@@ -827,7 +840,9 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
             if (row) created.push(mapTransaction(row));
           }
         } else {
-          await applyBalanceDelta(tx, input.accountId, input.kind === "income" ? input.amountCents : -input.amountCents);
+          if (isRealized(input.date)) {
+            await applyBalanceDelta(tx, input.accountId, input.kind === "income" ? input.amountCents : -input.amountCents);
+          }
           const id = newId("tx");
           await tx.run(
             `INSERT INTO transactions (id, book_id, account_id, kind, description, amount_cents, date, category_id, tags_json, is_pix, ai_created, ai_modified_at, user_corrected, source, created_at)
@@ -949,18 +964,24 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
           await assertCategoryInBook(tx, bookId, patch.categoryId);
         }
 
-        if (existing.kind !== "transfer") {
-          const oldSign = existing.kind === "income" ? -existing.amountCents : existing.amountCents;
-          const newSign = existing.kind === "income" ? nextAmount : -nextAmount;
-          await applyBalanceDelta(tx, existing.accountId, oldSign);
-          await applyBalanceDelta(tx, nextAcc, newSign);
-        }
-
         const nextDesc = patch.description?.trim() ? patch.description.trim() : existing.description;
         const nextDate = patch.date ?? existing.date;
         const nextCategoryId = patch.categoryId !== undefined ? patch.categoryId : existing.categoryId ?? null;
         const nextTags = patch.tags ?? existing.tags;
         const nextIsPix = patch.isPix ?? existing.isPix;
+
+        if (existing.kind !== "transfer") {
+          const oldActive = isRealized(existing.date) && !existing.refunded;
+          const newActive = isRealized(nextDate) && !existing.refunded;
+          if (oldActive) {
+            const oldUndo = existing.kind === "income" ? -existing.amountCents : existing.amountCents;
+            await applyBalanceDelta(tx, existing.accountId, oldUndo);
+          }
+          if (newActive) {
+            const newApply = existing.kind === "income" ? nextAmount : -nextAmount;
+            await applyBalanceDelta(tx, nextAcc, newApply);
+          }
+        }
 
         if (isAi) {
           await tx.run(
@@ -1052,8 +1073,10 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
           }
         }
 
-        if (existing.kind === "income") await applyBalanceDelta(tx, existing.accountId, -existing.amountCents);
-        if (existing.kind === "expense") await applyBalanceDelta(tx, existing.accountId, existing.amountCents);
+        if (isRealized(existing.date) && !existing.refunded) {
+          if (existing.kind === "income") await applyBalanceDelta(tx, existing.accountId, -existing.amountCents);
+          if (existing.kind === "expense") await applyBalanceDelta(tx, existing.accountId, existing.amountCents);
+        }
         await tx.run("DELETE FROM transactions WHERE id = $1 AND book_id = $2", [txId, bookId]);
 
         let logId: string | undefined;
@@ -1109,6 +1132,10 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
           throw new LedgerError("Lançamentos importados do Open Finance são imutáveis (ADR-0007).", 403);
         }
         const nextRefund = existing.refunded ? 0 : 1;
+        if (isRealized(existing.date) && existing.kind !== "transfer") {
+          const sign = existing.kind === "expense" ? 1 : -1;
+          await applyBalanceDelta(tx, existing.accountId, nextRefund === 1 ? sign * existing.amountCents : -sign * existing.amountCents);
+        }
         await tx.run("UPDATE transactions SET refunded = $1, user_corrected = 1 WHERE id = $2", [nextRefund, txId]);
         const updated = await tx.get<Record<string, unknown>>("SELECT * FROM transactions WHERE id = $1", [txId]);
         return mapTransaction(updated!);
@@ -1525,8 +1552,10 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
           if (snapshot?.action === "restore_transaction" && snapshot.transaction) {
             const orig = snapshot.transaction as Transaction;
             await assertAccountInBook(tx, logBookId, orig.accountId);
-            if (orig.kind === "income") await applyBalanceDelta(tx, orig.accountId, orig.amountCents);
-            if (orig.kind === "expense") await applyBalanceDelta(tx, orig.accountId, -orig.amountCents);
+            if (isRealized(orig.date) && !orig.refunded) {
+              if (orig.kind === "income") await applyBalanceDelta(tx, orig.accountId, orig.amountCents);
+              if (orig.kind === "expense") await applyBalanceDelta(tx, orig.accountId, -orig.amountCents);
+            }
             await tx.run(
               `INSERT INTO transactions (
                 id, book_id, account_id, destination_account_id, linked_book_id, linked_transaction_id, reserve_id,
@@ -1580,10 +1609,14 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
                 );
               }
               if (current.kind !== "transfer") {
-                const undoCurrent = current.kind === "income" ? -current.amountCents : current.amountCents;
-                const applyBefore = before.kind === "income" ? before.amountCents : -before.amountCents;
-                await applyBalanceDelta(tx, current.accountId, undoCurrent);
-                await applyBalanceDelta(tx, before.accountId, applyBefore);
+                if (isRealized(current.date) && !current.refunded) {
+                  const undoCurrent = current.kind === "income" ? -current.amountCents : current.amountCents;
+                  await applyBalanceDelta(tx, current.accountId, undoCurrent);
+                }
+                if (isRealized(before.date) && !before.refunded) {
+                  const applyBefore = before.kind === "income" ? before.amountCents : -before.amountCents;
+                  await applyBalanceDelta(tx, before.accountId, applyBefore);
+                }
               }
               await tx.run(
                 `UPDATE transactions SET description=$1, amount_cents=$2, date=$3, account_id=$4, category_id=$5, tags_json=$6, is_pix=$7, ai_modified_at=$8 WHERE id=$9`,
@@ -1619,7 +1652,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
                 "SELECT id FROM accounts WHERE id = $1 AND book_id = $2",
                 [current.accountId, logBookId]
               );
-              if (accExists) {
+              if (accExists && isRealized(current.date) && !current.refunded) {
                 if (current.kind === "income") await applyBalanceDelta(tx, current.accountId, -current.amountCents);
                 if (current.kind === "expense") await applyBalanceDelta(tx, current.accountId, current.amountCents);
               }
