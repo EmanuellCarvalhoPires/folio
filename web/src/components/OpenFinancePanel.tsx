@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Check,
+  Copy,
   CreditCard,
   ExternalLink,
+  KeyRound,
   Landmark,
   Link2,
   Lock,
@@ -28,11 +30,14 @@ export function OpenFinancePanel() {
 
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
+  const [webhookSecret, setWebhookSecret] = useState("");
+  const [generatedWebhookToken, setGeneratedWebhookToken] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [savingWebhook, setSavingWebhook] = useState(false);
   const [testingAuth, setTestingAuth] = useState(false);
   const [authStatusMsg, setAuthStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [registeringWebhook, setRegisteringWebhook] = useState(false);
 
   const [itemIdInput, setItemIdInput] = useState("");
   const [addingItem, setAddingItem] = useState(false);
@@ -143,17 +148,39 @@ export function OpenFinancePanel() {
     }
   };
 
-  const handleRegisterWebhook = async () => {
-    setRegisteringWebhook(true);
+  const handleCopyText = async (text: string, key: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 2000);
+  };
+
+  const handleGenerateWebhookToken = () => {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    const tok = `fl_wh_${hex}`;
+    setWebhookSecret(tok);
+    setGeneratedWebhookToken(tok);
+  };
+
+  const handleSaveWebhookSecret = async () => {
+    if (!clientId.trim() || !webhookSecret.trim()) return;
+    setSavingWebhook(true);
     try {
-      const webhookUrl = cloudTransport.buildUrl("/api/open-finance/webhook");
-      const res = await api.registerOpenFinanceWebhook(webhookUrl);
+      const targetWebhookUrl =
+        status?.config.webhookUrl || cloudTransport.buildUrl("/api/open-finance/webhook");
+      await api.saveOpenFinanceConfig({
+        clientId: clientId.trim(),
+        webhookSecret: webhookSecret.trim(),
+        webhookUrl: targetWebhookUrl,
+      });
+      setWebhookSecret("");
       await loadStatus();
-      showToast({ text: `Webhook registrado no Pluggy (${res.webhookUrl})`, tone: "success" });
+      showToast({ text: "Webhook Secret salvo com criptografia no Folio", tone: "success" });
     } catch (err) {
       showToast({ text: (err as Error).message, tone: "error" });
     } finally {
-      setRegisteringWebhook(false);
+      setSavingWebhook(false);
     }
   };
 
@@ -317,19 +344,6 @@ export function OpenFinancePanel() {
               {testingAuth ? "Testando..." : "Testar Pluggy"}
             </button>
             <button
-              type="button"
-              disabled={!cfg?.configured || registeringWebhook}
-              onClick={handleRegisterWebhook}
-              className="folio-btn min-h-9 px-3.5 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs"
-            >
-              <Webhook className="w-3.5 h-3.5" />
-              {registeringWebhook
-                ? "Registrando..."
-                : cfg?.pluggyWebhookId
-                  ? "Atualizar Webhook"
-                  : "Ativar Webhook"}
-            </button>
-            <button
               type="submit"
               disabled={savingConfig || !clientId.trim()}
               className="folio-btn min-h-9 px-4 py-2 bg-folio-accent text-folio-on-accent text-xs"
@@ -338,15 +352,6 @@ export function OpenFinancePanel() {
             </button>
           </div>
         </div>
-
-        {cfg?.pluggyWebhookId && (
-          <div className="text-[11px] text-folio-muted flex items-center gap-1.5">
-            <Check className="w-3.5 h-3.5 text-folio-receita shrink-0" />
-            <span>
-              Webhook em tempo real ativo em <code className="text-folio-text">{cfg.webhookUrl}</code>
-            </span>
-          </div>
-        )}
 
         {authStatusMsg && (
           <div className={`text-xs font-semibold ${authStatusMsg.ok ? "text-folio-receita" : "text-folio-despesa"}`}>
@@ -357,6 +362,104 @@ export function OpenFinancePanel() {
           <div className="text-xs font-semibold text-folio-despesa">Último aviso: {cfg.lastError}</div>
         )}
       </form>
+
+      {/* Webhook em tempo real (configurado via Dashboard Pluggy) */}
+      {cfg?.configured && (
+        <div className="p-4 rounded-xl bg-folio-elevated border border-folio-line space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-folio-text">
+              <Webhook className="w-3.5 h-3.5 text-folio-accent-text" />
+              <span>Webhook em tempo real (Dashboard Pluggy)</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                  cfg.hasWebhookSecret
+                    ? "bg-folio-receita-soft text-folio-receita"
+                    : "bg-folio-subtle text-folio-muted"
+                }`}
+              >
+                {cfg.hasWebhookSecret ? "Segredo salvo" : "Opcional"}
+              </span>
+            </div>
+            <a
+              href="https://dashboard.pluggy.ai"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-folio-accent-text hover:underline"
+            >
+              Abrir Dashboard Pluggy
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+
+          <p className="text-[11px] text-folio-muted">
+            No Dashboard do Pluggy (<span className="font-semibold text-folio-text-sec">Applications → Configure → Webhooks</span>),
+            cadastre a URL abaixo com evento <code className="text-folio-text">all</code> e adicione o header{" "}
+            <code className="text-folio-text">X-Folio-Webhook-Token</code> (ou cole o Webhook Secret HMAC do Pluggy).
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="flex-1 min-w-[220px] px-3 py-2 rounded-lg bg-folio-surface border border-folio-line text-xs font-mono text-folio-text overflow-x-auto">
+              {cfg.webhookUrl || cloudTransport.buildUrl("/api/open-finance/webhook")}
+            </code>
+            <button
+              type="button"
+              onClick={() =>
+                handleCopyText(cfg.webhookUrl || cloudTransport.buildUrl("/api/open-finance/webhook"), "wh_url")
+              }
+              className="folio-btn min-h-9 px-3 py-1.5 bg-folio-surface border border-folio-line-strong text-folio-text text-xs"
+            >
+              {copiedKey === "wh_url" ? <Check className="w-3.5 h-3.5 text-folio-receita" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === "wh_url" ? "URL copiada!" : "Copiar URL"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="password"
+              value={webhookSecret}
+              onChange={(e) => setWebhookSecret(e.target.value)}
+              placeholder={
+                cfg.hasWebhookSecret
+                  ? "•••••••• (Webhook Secret salvo — cole novo para trocar)"
+                  : "Cole o Webhook Secret do Pluggy ou clique em Gerar token..."
+              }
+              className="flex-1 min-w-[220px] h-9 px-3 rounded-lg bg-folio-surface border border-folio-line-strong text-xs font-mono text-folio-text"
+            />
+            <button
+              type="button"
+              onClick={handleGenerateWebhookToken}
+              className="folio-btn min-h-9 px-3 py-1.5 bg-folio-surface border border-folio-line-strong text-folio-text text-xs"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Gerar token
+            </button>
+            <button
+              type="button"
+              disabled={!webhookSecret.trim() || savingWebhook}
+              onClick={handleSaveWebhookSecret}
+              className="folio-btn min-h-9 px-3.5 py-1.5 bg-folio-accent text-folio-on-accent text-xs"
+            >
+              {savingWebhook ? "Salvando..." : "Salvar segredo"}
+            </button>
+          </div>
+
+          {generatedWebhookToken && (
+            <div className="p-3 rounded-lg bg-folio-accent-soft border border-folio-accent/30 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-folio-accent-text font-semibold">
+                Header: <code className="font-mono">X-Folio-Webhook-Token: {generatedWebhookToken}</code>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopyText(generatedWebhookToken, "wh_tok")}
+                className="folio-btn min-h-8 px-3 py-1 bg-folio-accent text-folio-on-accent text-xs"
+              >
+                {copiedKey === "wh_tok" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedKey === "wh_tok" ? "Copiado!" : "Copiar token"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Conexões bancárias (Items) */}
       {cfg?.configured && (

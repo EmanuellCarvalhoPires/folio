@@ -1,4 +1,4 @@
-{$FOLIO_DOMAIN:136-248-95-41.sslip.io} {
+{$FOLIO_DOMAIN:folio-acess.duckdns.org}, 136-248-95-41.sslip.io {
   encode zstd gzip
 
   header {

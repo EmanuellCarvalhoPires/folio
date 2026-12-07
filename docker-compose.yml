@@ -15,8 +15,8 @@ services:
       ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
       SEED_DEMO: ${SEED_DEMO:-false}
       TRUST_PROXY: "true"
-      CORS_ORIGIN: ${CORS_ORIGIN:-https://136-248-95-41.sslip.io,http://tauri.localhost,https://tauri.localhost}
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://136-248-95-41.sslip.io}
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://folio-acess.duckdns.org,https://136-248-95-41.sslip.io,http://tauri.localhost,https://tauri.localhost}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://folio-acess.duckdns.org}
       OPEN_FINANCE_DAILY_SYNC: ${OPEN_FINANCE_DAILY_SYNC:-true}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health || exit 1"]
@@ -34,7 +34,7 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      FOLIO_DOMAIN: ${FOLIO_DOMAIN:-136-248-95-41.sslip.io}
+      FOLIO_DOMAIN: ${FOLIO_DOMAIN:-folio-acess.duckdns.org}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
