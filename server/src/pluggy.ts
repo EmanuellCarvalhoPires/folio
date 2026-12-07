@@ -349,6 +349,26 @@ export function verifyPluggyWebhookSignature(
   return timingSafeEqualsStr(v1.toLowerCase(), expected.toLowerCase());
 }
 
+function isPluggyAllowedWebhookUrl(url: string | null | undefined): boolean {
+  if (!url || !url.startsWith("https://")) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host.endsWith(".local") ||
+      host.endsWith(".sslip.io") ||
+      host.endsWith(".nip.io") ||
+      host.endsWith(".xip.io")
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function extractDayFromIso(iso: string | null | undefined): number | null {
   if (!iso || iso.length < 10) return null;
   const day = Number(iso.slice(8, 10));
@@ -1033,14 +1053,25 @@ export function createPluggyService(deps: {
       opts?: { itemId?: string; webhookUrl?: string }
     ): Promise<{ accessToken: string; connectUrl: string }> {
       const creds = await resolveCredentials(userId);
-      const webhookUrl = opts?.webhookUrl?.trim() || creds?.webhookUrl || defaultWebhookUrl() || undefined;
-      const { accessToken } = await withApiKey(userId, (key) =>
-        client.createConnectToken(key, {
-          itemId: opts?.itemId,
-          clientUserId: userId,
-          webhookUrl,
-        })
-      );
+      const candidateWebhook = opts?.webhookUrl?.trim() || creds?.webhookUrl || defaultWebhookUrl() || undefined;
+      const webhookUrl = isPluggyAllowedWebhookUrl(candidateWebhook) ? candidateWebhook : undefined;
+      const { accessToken } = await withApiKey(userId, async (key) => {
+        try {
+          return await client.createConnectToken(key, {
+            itemId: opts?.itemId,
+            clientUserId: userId,
+            webhookUrl,
+          });
+        } catch (err) {
+          if (webhookUrl && err instanceof PluggyError && /webhook/i.test(err.message)) {
+            return client.createConnectToken(key, {
+              itemId: opts?.itemId,
+              clientUserId: userId,
+            });
+          }
+          throw err;
+        }
+      });
       return {
         accessToken,
         connectUrl: `https://connect.pluggy.ai/?connect_token=${encodeURIComponent(accessToken)}`,

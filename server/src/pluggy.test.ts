@@ -33,6 +33,9 @@ function createFakePluggyClient(state: {
       return { apiKey: "fake_pluggy_api_key_123" };
     },
     async createConnectToken(_apiKey, opts) {
+      if (opts?.webhookUrl && opts.webhookUrl.includes("sslip.io")) {
+        throw new Error("Webhook url host can't be localhost or a reserved/internal name");
+      }
       return { accessToken: `connect_${opts?.clientUserId ?? "anon"}_${opts?.itemId ?? "new"}` };
     },
     async getItem(_apiKey, itemId) {
@@ -279,6 +282,16 @@ describe("Open Finance Brasil (Meu Pluggy — ADR-0007)", () => {
       });
       assert.equal(statusRes.statusCode, 200);
       assert.ok(!statusRes.body.includes("segredo-pluggy-real-teste"));
+
+      // Connect token deve omitir webhookUrl com sslip.io e retornar URL válida do Pluggy Connect
+      const ctRes = await app.inject({
+        method: "POST",
+        url: "/api/open-finance/connect-token",
+        headers: authHeaders,
+        payload: { webhookUrl: "https://136-248-95-41.sslip.io/api/open-finance/webhook" },
+      });
+      assert.equal(ctRes.statusCode, 200);
+      assert.ok((ctRes.json().connectUrl as string).startsWith("https://connect.pluggy.ai/?connect_token="));
 
       // 3. Vincula Item e valida regras de mapeamento explícito 1-para-1 (ADR-0007)
       const addItemRes = await app.inject({
