@@ -50,7 +50,7 @@ function createFakePluggyClient(state: {
       return state.accountsByItem[itemId] ?? [];
     },
     async listTransactions(_apiKey, accountId) {
-      return { results: state.txsByAccount[accountId] ?? [], totalPages: 1 };
+      return { results: state.txsByAccount[accountId] ?? [], next: null };
     },
     async listWebhooks() {
       return webhooks.map((w) => ({ id: w.id, url: w.url, event: w.event }));

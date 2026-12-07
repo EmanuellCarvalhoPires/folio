@@ -101,8 +101,8 @@ export interface PluggyHttpClient {
   listTransactions(
     apiKey: string,
     accountId: string,
-    opts: { from: string; to: string; page: number; pageSize: number }
-  ): Promise<{ results: PluggyTransactionPayload[]; totalPages: number }>;
+    opts: { dateFrom: string; dateTo: string; next?: string | null }
+  ): Promise<{ results: PluggyTransactionPayload[]; next: string | null }>;
   listWebhooks(apiKey: string): Promise<Array<{ id: string; url: string; event: string }>>;
   createWebhook(
     apiKey: string,
@@ -219,26 +219,44 @@ export function createPluggyFetchClient(baseUrl = PLUGGY_API_BASE): PluggyHttpCl
     async listTransactions(
       apiKey: string,
       accountId: string,
-      opts: { from: string; to: string; page: number; pageSize: number }
-    ): Promise<{ results: PluggyTransactionPayload[]; totalPages: number }> {
-      const qs = new URLSearchParams({
-        accountId,
-        from: opts.from,
-        to: opts.to,
-        page: String(opts.page),
-        pageSize: String(opts.pageSize),
-      });
-      const res = await fetch(`${root}/transactions?${qs.toString()}`, {
+      opts: { dateFrom: string; dateTo: string; next?: string | null }
+    ): Promise<{ results: PluggyTransactionPayload[]; next: string | null }> {
+      let url: string;
+      if (opts.next) {
+        if (opts.next.startsWith("http://") || opts.next.startsWith("https://")) {
+          url = opts.next;
+        } else if (opts.next.startsWith("/")) {
+          url = `${root}${opts.next}`;
+        } else if (opts.next.startsWith("?")) {
+          url = `${root}/v2/transactions${opts.next}`;
+        } else {
+          const qs = new URLSearchParams({
+            accountId,
+            dateFrom: opts.dateFrom,
+            dateTo: opts.dateTo,
+            after: opts.next,
+          });
+          url = `${root}/v2/transactions?${qs.toString()}`;
+        }
+      } else {
+        const qs = new URLSearchParams({
+          accountId,
+          dateFrom: opts.dateFrom,
+          dateTo: opts.dateTo,
+        });
+        url = `${root}/v2/transactions?${qs.toString()}`;
+      }
+      const res = await fetch(url, {
         method: "GET",
         headers: { Accept: "application/json", "X-API-KEY": apiKey },
       });
       const data = await parsePluggyResponse<{
         results?: PluggyTransactionPayload[];
-        totalPages?: number;
+        next?: string | null;
       }>(res, "listar transações");
       return {
         results: Array.isArray(data.results) ? data.results : [],
-        totalPages: Number(data.totalPages || 1),
+        next: typeof data.next === "string" && data.next.trim() ? data.next.trim() : null,
       };
     },
 
@@ -795,24 +813,22 @@ export function createPluggyService(deps: {
         const folioAccType = String(folioAccRow.type) as AccountType;
         const closingDay = folioAccRow.closing_day != null ? Number(folioAccRow.closing_day) : remoteAcc.closingDay ?? 10;
 
-        // Paginação das transações na API Pluggy
+        // Paginação via cursor na API Pluggy v2 (GET /v2/transactions)
         const allPluggyTxs: PluggyTransactionPayload[] = [];
         try {
-          let page = 1;
-          let totalPages = 1;
-          const MAX_PAGES = 10;
-          while (page <= totalPages && page <= MAX_PAGES) {
+          let nextCursor: string | null = null;
+          const MAX_PAGES = 20;
+          for (let p = 0; p < MAX_PAGES; p++) {
             const resp = await withApiKey(userId, (key) =>
               client.listTransactions(key, mapping.pluggyAccountId, {
-                from: fromIso,
-                to: toIso,
-                page,
-                pageSize: 500,
+                dateFrom: fromIso,
+                dateTo: toIso,
+                next: nextCursor,
               })
             );
             allPluggyTxs.push(...resp.results);
-            totalPages = Math.max(1, resp.totalPages || 1);
-            page += 1;
+            if (!resp.next) break;
+            nextCursor = resp.next;
           }
         } catch (err) {
           errors.push(`Conta "${mapping.pluggyAccountName}": ${(err as Error).message}`);

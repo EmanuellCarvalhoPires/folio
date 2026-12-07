@@ -493,9 +493,11 @@ export function ConfigScreen() {
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="url"
+            name="folio-server-url"
+            autoComplete="off"
             value={serverUrlInput}
             onChange={(e) => setServerUrlInput(e.target.value)}
-            placeholder="https://136-248-95-41.sslip.io"
+            placeholder="https://folio-acess.duckdns.org"
             className="flex-1 min-w-[240px] h-10 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs font-mono text-folio-text"
           />
           <button
