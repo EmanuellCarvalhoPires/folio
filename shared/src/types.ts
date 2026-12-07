@@ -2,6 +2,17 @@ export type BookType = "individual" | "comercial";
 export type BankSlug = "nubank" | "itau" | "picpay" | "mp" | "custom";
 export type AccountType = "checking" | "card" | "wallet";
 export type TransactionKind = "income" | "expense" | "transfer";
+export type TransactionStatus = "realized" | "pending";
+export type TransferSubtype =
+  | "accounts"
+  | "books"
+  | "books_out"
+  | "books_in"
+  | "aporte"
+  | "resgate"
+  | "invoice_payment"
+  | "investment_apply"
+  | "investment_redeem";
 export type InvoiceStatus = "open" | "paid" | "overdue";
 export type ReserveMode = "comum" | "turbo";
 export type InvestmentType = "cdb" | "tesouro" | "lci_lca" | "acoes" | "fiis" | "fundos" | "cripto" | "outros";
@@ -11,10 +22,12 @@ export interface Investment {
   id: string;
   bookId: string;
   bankId: string;
+  checkingAccountId?: string | null;
   name: string;
   type: InvestmentType;
   appliedCents: number;
   currentCents: number;
+  yieldGainCents: number;
   yieldInfo?: string | null;
   createdAt: string;
 }
@@ -51,7 +64,12 @@ export interface Account {
   bankId: string | null; // null apenas para Carteira (dinheiro vivo)
   name: string;
   type: AccountType;
-  balanceCents: number; // Conta corrente (pode ser < 0) e Carteira (nunca < 0). Cartão usa faturas.
+  initialBalanceCents: number; // saldo base inicial (fonte da verdade para derivação)
+  balanceCents: number; // Saldo Atual derivado (Efetivados) para CC/Carteira; 0 para Cartão
+  projectedBalanceCents: number; // Saldo Previsto derivado (Efetivados + Previstos até o fim do mês)
+  usedLimitCents?: number; // Cartão: dívida total real (faturas + parcelas futuras - pagamentos/créditos)
+  availableLimitCents?: number; // Cartão: limiteTotal - usedLimitCents (pode > limite se saldo positivo)
+  totalDebtCents?: number; // Cartão: dívida total real (negativo indica crédito/saldo positivo)
   last4?: string | null;
   limitCents?: number | null;
   closingDay?: number | null;
@@ -82,15 +100,20 @@ export interface Transaction {
   linkedBookId?: string | null;
   linkedTransactionId?: string | null;
   reserveId?: string | null;
+  investmentId?: string | null;
+  refundOfTransactionId?: string | null;
+  invoiceCycleKey?: string | null;
   kind: TransactionKind;
-  transferSubtype?: "accounts" | "books" | "aporte" | "resgate" | null;
+  transferSubtype?: TransferSubtype | null;
+  status: TransactionStatus;
+  statusManual: boolean;
   description: string;
-  amountCents: number; // sempre positivo; direção vem de `kind`
+  amountCents: number; // sempre positivo; direção vem de `kind` e `transferSubtype`
   date: string; // YYYY-MM-DD
   categoryId?: string | null;
   tags: string[];
   isPix: boolean;
-  refunded: boolean; // Estorno (cartão): mantém na lista, tira do total da fatura e trava IA
+  refunded: boolean; // true quando estornado integralmente (ou via estorno legado)
   installmentGroupId?: string | null;
   installmentNumber?: number | null;
   installmentTotal?: number | null;
@@ -102,6 +125,17 @@ export interface Transaction {
   source?: TransactionSource; // manual | ai | open_finance (ADR-0005 + ADR-0007)
   externalId?: string | null; // deduplicação idempotente para Open Finance (Fase 2)
   createdAt: string;
+}
+
+export interface InvoicePayment {
+  id: string;
+  cardId: string;
+  cycleKey: string;
+  sourceAccountId: string;
+  sourceAccountName: string;
+  amountCents: number;
+  date: string;
+  description: string;
 }
 
 export interface InvoiceCycle {
@@ -118,9 +152,15 @@ export interface InvoiceCycle {
   closingDay: number;
   dueDay: number;
   limitCents: number;
-  totalCents: number; // exclui estornados
-  refundedCents: number;
+  totalCents: number; // líquido de créditos/estornos do ciclo (>= 0)
+  refundedCents: number; // total estornado/creditado no ciclo
+  paidCents: number; // total efetivamente pago neste ciclo via transferências invoice_payment
+  remainingCents: number; // falta pagar neste ciclo (>= 0)
+  creditBalanceCents: number; // saldo positivo/crédito adicional se pagou/estornou acima do total
+  totalCardDebtCents: number; // dívida total real do cartão (todos os ciclos + parcelas futuras - pagamentos)
+  availableLimitCents: number; // limite real disponível (limitCents - totalCardDebtCents)
   status: InvoiceStatus;
+  payments: InvoicePayment[];
   transactions: Transaction[];
 }
 
@@ -130,11 +170,24 @@ export interface Reserve {
   checkingAccountId: string;
   name: string;
   balanceCents: number;
+  yieldGainCents: number;
   goalCents: number;
   goalDate?: string | null; // YYYY-MM-DD
   cdiAnnualPct: number; // ex.: 12.15
   mode: ReserveMode; // comum = 100%, turbo = 115%
   createdAt: string;
+}
+
+export interface PatrimonySummary {
+  liquidityCents: number; // 1. Contas Correntes + Carteira (Efetivado)
+  projectedLiquidityCents: number; // Liquidez prevista no fim do mês
+  reservesCents: number; // 2. Reservas (Caixinhas)
+  investmentsCents: number; // 3. Investimentos (Valor Atual)
+  totalAssetsCents: number; // Liquidez + Reservas + Investimentos
+  openInvoicesCents: number; // Faturas abertas/atrasadas não pagas (todos os ciclos <= atual)
+  liabilitiesCents: number; // 4. Passivos = Dívida total real nos Cartões (incl. parcelas futuras)
+  netWorthCents: number; // 5. Patrimônio Líquido = totalAssetsCents - liabilitiesCents
+  freeBalanceAfterInvoicesCents: number; // Indicador auxiliar: Liquidez - Faturas em aberto
 }
 
 export interface AiLogEntry {
@@ -161,19 +214,25 @@ export interface McpTokenInfo {
   lastUsedAt?: string | null;
 }
 
-export interface MonthSummary {
-  year: number;
-  month: number; // 1..12
+export interface MonthCategorySlice {
+  categoryId: string;
+  name: string;
+  color: string;
+  icon: string;
+  totalCents: number;
+  pct: number;
+}
+
+export interface MonthKpiTotals {
   incomeCents: number;
   expenseCents: number;
   netCents: number;
   savingsPct: number;
-  byCategory: {
-    categoryId: string;
-    name: string;
-    color: string;
-    icon: string;
-    totalCents: number;
-    pct: number;
-  }[];
+  byCategory: MonthCategorySlice[];
+}
+
+export interface MonthSummary extends MonthKpiTotals {
+  year: number;
+  month: number; // 1..12
+  projected: MonthKpiTotals; // Efetivados + Previstos do mês
 }

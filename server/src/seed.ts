@@ -48,21 +48,22 @@ export async function seedDemoIfEmpty(db: DbClient, passwordOverride?: string): 
   }
 
   // Contas correntes, Cartões e Carteira (PicPay com saldo negativo -R$ 120,00 conforme ADR-0003)
-  const accounts = [
-    ["acc_nu_cc", "book_pessoal", "bnk_nubank", "Nubank · Conta corrente", "checking", 482000, null, null, null, null, "Ag 0001 · Pix principal"],
-    ["acc_nu_card", "book_pessoal", "bnk_nubank", "Nubank Ultravioleta", "card", 0, "4829", 600000, 10, 17, null],
-    ["acc_itau_cc", "book_pessoal", "bnk_itau", "Itaú · Conta corrente", "checking", 541080, null, null, null, null, "Ag 3410 · Salário e boletos"],
-    ["acc_itau_card", "book_pessoal", "bnk_itau", "Itaú Click Platinum", "card", 0, "7314", 450000, 5, 12, null],
-    ["acc_pp_cc", "book_pessoal", "bnk_picpay", "PicPay · Conta corrente", "checking", -12000, null, null, null, null, "Saldo negativo após Pix"],
-    ["acc_pp_card", "book_pessoal", "bnk_picpay", "PicPay Card Gold", "card", 0, "2190", 250000, 18, 25, null],
-    ["acc_mp_cc", "book_pessoal", "bnk_mp", "Mercado Pago · Conta corrente", "checking", 79000, null, null, null, null, "Conta digital · Pix QR"],
-    ["acc_mp_card", "book_pessoal", "bnk_mp", "Mercado Pago Visa", "card", 0, "8841", 300000, 22, 1, null],
-    ["acc_wallet", "book_pessoal", null, "Carteira (Dinheiro vivo)", "wallet", 34000, null, null, null, null, "Sem banco · Saldo não fica negativo"],
-    ["acc_com_cc", "book_comercial", "bnk_mp_com", "Mercado Pago PJ · Corrente", "checking", 1260000, null, null, null, null, "Recebimentos de projetos"],
+  // initial_balance_cents ajustado para que o saldo derivado (initial + txs seedadas) resulte exatamente no saldo esperado
+  const accounts: [string, string, string | null, string, string, number, number, string | null, number | null, number | null, number | null, string | null][] = [
+    ["acc_nu_cc", "book_pessoal", "bnk_nubank", "Nubank · Conta corrente", "checking", 482000, 482000, null, null, null, null, "Ag 0001 · Pix principal"],
+    ["acc_nu_card", "book_pessoal", "bnk_nubank", "Nubank Ultravioleta", "card", 0, 0, "4829", 600000, 10, 17, null],
+    ["acc_itau_cc", "book_pessoal", "bnk_itau", "Itaú · Conta corrente", "checking", -68920, 541080, null, null, null, null, "Ag 3410 · Salário e boletos"],
+    ["acc_itau_card", "book_pessoal", "bnk_itau", "Itaú Click Platinum", "card", 0, 0, "7314", 450000, 5, 12, null],
+    ["acc_pp_cc", "book_pessoal", "bnk_picpay", "PicPay · Conta corrente", "checking", -12000, -12000, null, null, null, null, "Saldo negativo após Pix"],
+    ["acc_pp_card", "book_pessoal", "bnk_picpay", "PicPay Card Gold", "card", 0, 0, "2190", 250000, 18, 25, null],
+    ["acc_mp_cc", "book_pessoal", "bnk_mp", "Mercado Pago · Conta corrente", "checking", 79000, 79000, null, null, null, null, "Conta digital · Pix QR"],
+    ["acc_mp_card", "book_pessoal", "bnk_mp", "Mercado Pago Visa", "card", 0, 0, "8841", 300000, 22, 1, null],
+    ["acc_wallet", "book_pessoal", null, "Carteira (Dinheiro vivo)", "wallet", 34000, 34000, null, null, null, null, "Sem banco · Saldo não fica negativo"],
+    ["acc_com_cc", "book_comercial", "bnk_mp_com", "Mercado Pago PJ · Corrente", "checking", 610000, 1260000, null, null, null, null, "Recebimentos de projetos"],
   ];
   for (const a of accounts) {
     await db.run(
-      "INSERT INTO accounts (id, book_id, bank_id, name, type, balance_cents, last4, limit_cents, closing_day, due_day, agency_info, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+      "INSERT INTO accounts (id, book_id, bank_id, name, type, initial_balance_cents, balance_cents, last4, limit_cents, closing_day, due_day, agency_info, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
       [...a, now]
     );
   }

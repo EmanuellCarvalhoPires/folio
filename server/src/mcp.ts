@@ -214,6 +214,61 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "pagar_fatura",
+    description: "Paga fatura de cartão (total, parcial ou antecipado) via transferência real da Conta corrente ou Carteira para o Cartão, sem duplicar despesa (ADR-0002).",
+    inputSchema: {
+      type: "object",
+      required: ["book", "cardName"],
+      properties: {
+        book: { type: "string" },
+        cardName: { type: "string", description: "Nome do cartão (ex.: Nubank Ultravioleta)." },
+        cycle: { type: "string", description: "Ciclo YYYY-MM (padrão: mês atual)." },
+        sourceAccountName: { type: "string", description: "Conta pagadora (padrão: Conta corrente do mesmo banco)." },
+        amountBRL: { type: "number", description: "Valor em reais (omita para pagar o restante total da fatura)." },
+        date: { type: "string", description: "YYYY-MM-DD (padrão: hoje)." },
+      },
+    },
+  },
+  {
+    name: "estornar_lancamento",
+    description: "Cria lançamento de crédito/estorno vinculado (total ou parcial, no Cartão ou na Conta corrente/Pix) abatendo a categoria original sem inflar Receitas (ADR-0002 + ADR-0008).",
+    inputSchema: {
+      type: "object",
+      required: ["book", "transactionId"],
+      properties: {
+        book: { type: "string" },
+        transactionId: { type: "string" },
+        amountBRL: { type: "number", description: "Valor parcial em reais (omita para estorno total)." },
+        date: { type: "string", description: "YYYY-MM-DD do crédito/estorno (permite estorno em ciclo posterior)." },
+        confirmedInChat: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "efetivar_lancamento",
+    description: "Alterna status de um lançamento ou transferência entre Efetivado (realized) e Previsto (pending) (ADR-0008).",
+    inputSchema: {
+      type: "object",
+      required: ["book", "transactionId", "realized"],
+      properties: {
+        book: { type: "string" },
+        transactionId: { type: "string" },
+        realized: { type: "boolean", description: "true = Efetivado; false = Previsto." },
+      },
+    },
+  },
+  {
+    name: "resumo_patrimonio",
+    description: "Retorna a hierarquia patrimonial real em 5 camadas (Liquidez, Reservas, Investimentos, Passivos, Patrimônio Líquido) + Saldo livre após faturas e limites dos cartões (ADR-0008).",
+    inputSchema: {
+      type: "object",
+      required: ["book"],
+      properties: {
+        book: { type: "string" },
+      },
+    },
+  },
 ];
 
 const criarLivroSchema = z.object({
@@ -304,6 +359,26 @@ const apagarEstruturaSchema = z.object({
   entityType: z.enum(["book", "bank", "account", "reserve"]),
   entityId: z.string().min(1, "Informe entityId."),
   confirmedInChat: z.boolean().optional(),
+});
+
+const pagarFaturaSchema = z.object({
+  cardName: z.string().min(1, "Informe cardName."),
+  cycle: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  sourceAccountName: z.string().optional(),
+  amountBRL: z.coerce.number().positive().optional(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+const estornarLancamentoSchema = z.object({
+  transactionId: z.string().min(1, "Informe transactionId."),
+  amountBRL: z.coerce.number().positive().optional(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  confirmedInChat: z.boolean().optional(),
+});
+
+const efetivarLancamentoSchema = z.object({
+  transactionId: z.string().min(1, "Informe transactionId."),
+  realized: z.boolean(),
 });
 
 export async function registerMcpRoute(
@@ -545,7 +620,17 @@ export async function registerMcpRoute(
             incomeCents: ov.summary.incomeCents,
             expenseCents: ov.summary.expenseCents,
             netCents: ov.summary.netCents,
-            accounts: ov.accounts.map((a) => ({ id: a.id, name: a.name, type: a.type, balanceCents: a.balanceCents })),
+            projected: ov.summary.projected,
+            patrimony: ov.patrimony,
+            accounts: ov.accounts.map((a) => ({
+              id: a.id,
+              name: a.name,
+              type: a.type,
+              balanceCents: a.balanceCents,
+              projectedBalanceCents: a.projectedBalanceCents,
+              totalDebtCents: a.totalDebtCents,
+              availableLimitCents: a.availableLimitCents,
+            })),
             reserves: ov.reserves.map((r) => ({ id: r.id, name: r.name, balanceCents: r.balanceCents })),
             transactions: ov.transactions,
           });
@@ -633,6 +718,92 @@ export async function registerMcpRoute(
             Boolean(parsed.data.confirmedInChat)
           );
           return ok({ ok: true, summary: deleted.summary, returnedCents: deleted.returnedCents });
+        }
+
+        if (toolName === "pagar_fatura") {
+          const parsed = pagarFaturaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const card = await ledger.resolveAccountByName(book.id, parsed.data.cardName, "card");
+          const sourceAcc = parsed.data.sourceAccountName
+            ? await ledger.resolveAccountByName(book.id, parsed.data.sourceAccountName)
+            : undefined;
+          const cycle = parsed.data.cycle ?? new Date().toISOString().slice(0, 7);
+          const paid = await ledger.payInvoice(
+            userId,
+            book.id,
+            {
+              cardId: card.id,
+              cycleKey: cycle,
+              sourceAccountId: sourceAcc?.id,
+              amountCents: parsed.data.amountBRL !== undefined ? Math.round(parsed.data.amountBRL * 100) : undefined,
+              date: parsed.data.date,
+            },
+            { kind: "ai", toolName: "pagar_fatura" }
+          );
+          return ok({
+            ok: true,
+            paymentId: paid.paymentId,
+            summary: paid.summary,
+            invoiceStatus: paid.invoice.status,
+            remainingCents: paid.invoice.remainingCents,
+            availableLimitCents: paid.invoice.availableLimitCents,
+          });
+        }
+
+        if (toolName === "estornar_lancamento") {
+          const parsed = estornarLancamentoSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const ref = await ledger.refundTransaction(
+            userId,
+            book.id,
+            parsed.data.transactionId,
+            {
+              amountCents: parsed.data.amountBRL !== undefined ? Math.round(parsed.data.amountBRL * 100) : undefined,
+              date: parsed.data.date,
+            },
+            { kind: "ai", confirmedInChat: Boolean(parsed.data.confirmedInChat), toolName: "estornar_lancamento" }
+          );
+          return ok({
+            ok: true,
+            refundTransactionId: ref.refundTransaction.id,
+            originalRefunded: ref.original.refunded,
+            summary: ref.summary,
+          });
+        }
+
+        if (toolName === "efetivar_lancamento") {
+          const parsed = efetivarLancamentoSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const res = await ledger.setTransactionStatus(
+            userId,
+            book.id,
+            parsed.data.transactionId,
+            parsed.data.realized ? "realized" : "pending",
+            { kind: "ai", toolName: "efetivar_lancamento" }
+          );
+          return ok({
+            ok: true,
+            transactionId: res.transaction.id,
+            status: res.transaction.status,
+            summary: res.summary,
+          });
+        }
+
+        if (toolName === "resumo_patrimonio") {
+          const res = await ledger.getPatrimonySummary(userId, book.id);
+          return ok({
+            book: { id: res.book.id, name: res.book.name },
+            patrimony: res.patrimony,
+            cards: res.accounts
+              .filter((a) => a.type === "card")
+              .map((c) => ({
+                id: c.id,
+                name: c.name,
+                limitCents: c.limitCents ?? 0,
+                totalDebtCents: c.totalDebtCents ?? 0,
+                availableLimitCents: c.availableLimitCents ?? 0,
+              })),
+          });
         }
 
         return fail(`Tool MCP desconhecida: ${toolName}`);

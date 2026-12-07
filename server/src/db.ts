@@ -239,6 +239,57 @@ async function runMigrations(db: DbClient): Promise<void> {
         }
       },
     },
+    {
+      version: 4,
+      name: "004_real_banking_accounting",
+      up: async (tx) => {
+        if (!(await hasColumn(tx, "accounts", "initial_balance_cents"))) {
+          await tx.run("ALTER TABLE accounts ADD COLUMN initial_balance_cents INTEGER");
+          await tx.run("UPDATE accounts SET initial_balance_cents = balance_cents WHERE initial_balance_cents IS NULL");
+        }
+        if (!(await hasColumn(tx, "transactions", "status"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN status TEXT NOT NULL DEFAULT 'realized'");
+        }
+        if (!(await hasColumn(tx, "transactions", "status_manual"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN status_manual INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!(await hasColumn(tx, "transactions", "refund_of_tx_id"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN refund_of_tx_id TEXT");
+        }
+        if (!(await hasColumn(tx, "transactions", "invoice_cycle_key"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN invoice_cycle_key TEXT");
+        }
+        if (!(await hasColumn(tx, "transactions", "investment_id"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN investment_id TEXT");
+        }
+        if (!(await hasColumn(tx, "reserves", "yield_gain_cents"))) {
+          await tx.run("ALTER TABLE reserves ADD COLUMN yield_gain_cents INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!(await hasColumn(tx, "investments", "checking_account_id"))) {
+          await tx.run("ALTER TABLE investments ADD COLUMN checking_account_id TEXT");
+        }
+        if (!(await hasColumn(tx, "investments", "yield_gain_cents"))) {
+          await tx.run("ALTER TABLE investments ADD COLUMN yield_gain_cents INTEGER NOT NULL DEFAULT 0");
+        }
+        await tx.run(`CREATE TABLE IF NOT EXISTS patrimony_adjustments (
+          id TEXT PRIMARY KEY,
+          book_id TEXT NOT NULL,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          previous_cents INTEGER NOT NULL,
+          new_cents INTEGER NOT NULL,
+          delta_cents INTEGER NOT NULL,
+          note TEXT,
+          date TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        )`);
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_tx_refund_of ON transactions(refund_of_tx_id)");
+        await tx.run(
+          "CREATE INDEX IF NOT EXISTS idx_tx_invoice_cycle ON transactions(destination_account_id, invoice_cycle_key)"
+        );
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_patrimony_adj_book ON patrimony_adjustments(book_id, entity_id)");
+      },
+    },
   ];
 
   for (const m of migrations) {

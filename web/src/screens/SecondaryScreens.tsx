@@ -100,9 +100,21 @@ export function LivrosScreen() {
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
-                <div className="mt-4 pt-3 border-t border-folio-line flex items-center justify-between">
-                  <span className="text-xs text-folio-muted">Saldo em contas</span>
-                  <span className="text-base font-bold tabular-nums text-folio-text">{formatBRL(b.totalBalanceCents)}</span>
+                <div className="mt-4 pt-3 border-t border-folio-line grid grid-cols-3 gap-2 text-xs">
+                  <div>
+                    <div className="text-[11px] text-folio-muted">Patrimônio Líquido</div>
+                    <div className={`text-sm font-bold tabular-nums ${b.patrimony.netWorthCents < 0 ? "text-folio-despesa" : "text-folio-text"}`}>
+                      {formatBRL(b.patrimony.netWorthCents)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-folio-muted">Liquidez</div>
+                    <div className="text-sm font-bold tabular-nums text-folio-text">{formatBRL(b.patrimony.liquidityCents)}</div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[11px] text-folio-muted">Passivos</div>
+                    <div className="text-sm font-bold tabular-nums text-folio-despesa">{formatBRL(b.patrimony.liabilitiesCents)}</div>
+                  </div>
                 </div>
               </div>
             );

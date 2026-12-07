@@ -150,6 +150,7 @@ export function MesScreen({
 
   // Apenas 2 seções principais: Receitas e Despesas (clicar na ativa mostra ambas)
   const [section, setSection] = useState<"income" | "expense" | null>("expense");
+  const [includePending, setIncludePending] = useState(false);
   const [selectedFilters, setSelectedFilters] = useState<string[]>([]);
   const [filterQuery, setFilterQuery] = useState("");
   const [showFilters, setShowFilters] = useState(false);
@@ -444,12 +445,29 @@ export function MesScreen({
     }
   };
 
+  const handleToggleStatus = async (tx: Transaction) => {
+    if (isOpenFinanceTx(tx)) return;
+    const next = tx.status === "realized" ? "pending" : "realized";
+    try {
+      await api.setTransactionStatus(activeBookId, tx.id, next);
+      await refresh();
+      showToast({
+        text: next === "realized" ? `"${tx.description}" efetivado.` : `"${tx.description}" marcado como previsto.`,
+        tone: "success",
+      });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    }
+  };
+
   if (overviewError) return <ErrorCard message={overviewError} onRetry={refresh} />;
   if (loadingOverview && !overview) return <MonthSkeleton />;
   if (!overview) return null;
 
-  const { summary } = overview;
-  const expenseRatio = summary.incomeCents > 0 ? Math.round((summary.expenseCents / summary.incomeCents) * 100) : 0;
+  const { summary, patrimony } = overview;
+  const activeKpi = includePending && summary.projected ? summary.projected : summary;
+  const expenseRatio = activeKpi.incomeCents > 0 ? Math.round((activeKpi.expenseCents / activeKpi.incomeCents) * 100) : 0;
+  const pendingCount = transactions.filter((t) => t.status === "pending").length;
 
   const bankStrip = banks.map((b) => {
     const bankAccs = accounts.filter((a) => a.bankId === b.id);
@@ -510,6 +528,24 @@ export function MesScreen({
 
           <button
             type="button"
+            onClick={() => setIncludePending((v) => !v)}
+            aria-pressed={includePending}
+            className={`min-h-[34px] px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer inline-flex items-center gap-1.5 ${
+              includePending
+                ? "bg-folio-accent-soft border-folio-accent text-folio-accent-text"
+                : "bg-folio-surface border-folio-line text-folio-text-sec hover:border-folio-line-strong"
+            }`}
+          >
+            <span>{includePending ? "Efetivados + Previstos" : "Só Efetivados"}</span>
+            {pendingCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-folio-subtle text-[10px] font-bold tabular-nums">
+                {pendingCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={onNewTransfer}
             className="folio-btn px-4 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-sm hover:bg-folio-elevated"
           >
@@ -543,7 +579,7 @@ export function MesScreen({
             </span>
           </div>
           <div className="text-[22px] font-bold tracking-tight tabular-nums text-folio-receita">
-            {formatBRL(summary.incomeCents)}
+            {formatBRL(activeKpi.incomeCents)}
           </div>
           <div className="text-xs text-folio-muted tabular-nums">
             {incomeCount} {incomeCount === 1 ? "entrada" : "entradas"}
@@ -558,7 +594,7 @@ export function MesScreen({
             </span>
           </div>
           <div className="text-[22px] font-bold tracking-tight tabular-nums text-folio-despesa">
-            {formatBRL(summary.expenseCents)}
+            {formatBRL(activeKpi.expenseCents)}
           </div>
           <div className="text-xs text-folio-muted tabular-nums">{expenseRatio}% das receitas</div>
         </div>
@@ -570,16 +606,21 @@ export function MesScreen({
               <PiggyBank className="w-4 h-4" />
             </span>
           </div>
-          <div className={`text-[22px] font-bold tracking-tight tabular-nums ${summary.netCents >= 0 ? "text-folio-accent-text" : "text-folio-despesa"}`}>
-            {formatBRL(summary.netCents)}
+          <div className={`text-[22px] font-bold tracking-tight tabular-nums ${activeKpi.netCents >= 0 ? "text-folio-accent-text" : "text-folio-despesa"}`}>
+            {formatBRL(activeKpi.netCents)}
           </div>
-          <div className="text-xs font-semibold text-folio-receita tabular-nums">
-            {summary.savingsPct >= 0 ? `+${summary.savingsPct}% economizado` : `${summary.savingsPct}% déficit`}
+          <div className="text-xs font-semibold text-folio-receita tabular-nums flex items-center justify-between gap-2">
+            <span>{activeKpi.savingsPct >= 0 ? `+${activeKpi.savingsPct}% economizado` : `${activeKpi.savingsPct}% déficit`}</span>
+            {patrimony && (
+              <span className="text-[11px] font-medium text-folio-muted" title="Liquidez menos faturas em aberto">
+                Livre: {formatBRL(patrimony.freeBalanceAfterInvoicesCents)}
+              </span>
+            )}
           </div>
         </div>
 
         <div className="bg-folio-surface border border-folio-line rounded-2xl p-3 flex items-center min-w-0">
-          <DonutChart slices={summary.byCategory} totalCents={summary.expenseCents} compact />
+          <DonutChart slices={activeKpi.byCategory} totalCents={activeKpi.expenseCents} compact />
         </div>
       </div>
 
@@ -1079,6 +1120,11 @@ export function MesScreen({
                               </td>
                               <td className="py-2 px-3 font-semibold text-folio-text">
                                 <span className={tx.refunded ? "line-through" : ""}>{tx.description}</span>
+                                {tx.status === "pending" && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ml-1.5 bg-folio-aviso-soft text-folio-aviso">
+                                    Previsto
+                                  </span>
+                                )}
                                 {tx.refunded && (
                                   <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ml-1.5 bg-folio-subtle text-folio-muted">
                                     Estornado
@@ -1117,6 +1163,19 @@ export function MesScreen({
                                   </span>
                                 ) : (
                                   <div className="inline-flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleStatus(tx)}
+                                      title={tx.status === "realized" ? "Efetivado (clique para marcar previsto)" : "Previsto (clique para efetivar)"}
+                                      aria-label={`Alternar status de ${tx.description}`}
+                                      className={`p-1 rounded cursor-pointer ${
+                                        tx.status === "realized"
+                                          ? "text-folio-receita hover:bg-folio-receita-soft"
+                                          : "text-folio-aviso hover:bg-folio-aviso-soft"
+                                      }`}
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
                                     <button
                                       type="button"
                                       onClick={() => onEditTransaction(tx)}

@@ -18,9 +18,10 @@ import {
 import {
   computeReserveMonthlyGrossYieldCents,
   formatBRL,
+  type Account,
+  type Investment,
   type InvestmentType,
   type InvoiceCycle,
-  type InvoiceStatus,
   type Reserve,
   type Transaction,
 } from "@folio/shared";
@@ -72,8 +73,13 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
   const [flippedCardId, setFlippedCardId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [busyInvoice, setBusyInvoice] = useState(false);
+  const [payInvoiceModal, setPayInvoiceModal] = useState<InvoiceCycle | null>(null);
   const [showNewReserve, setShowNewReserve] = useState(false);
   const [moveModal, setMoveModal] = useState<{ reserve: Reserve; action: "aporte" | "resgate" } | null>(null);
+  const [reconcileModal, setReconcileModal] = useState<
+    { kind: "reserve"; item: Reserve } | { kind: "investment"; item: Investment } | null
+  >(null);
+  const [redeemInvModal, setRedeemInvModal] = useState<Investment | null>(null);
   const [showNewInvestment, setShowNewInvestment] = useState(false);
 
   const bank = overview?.banks.find((b) => b.id === bankId) || null;
@@ -125,7 +131,9 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
     const checkingTotalCents = checkingAccounts.reduce((s, a) => s + a.balanceCents, 0);
     const reservesTotalCents = reserves.reduce((s, r) => s + r.balanceCents, 0);
     const investmentsTotalCents = investments.reduce((s, i) => s + i.currentCents, 0);
+    const cardDebtTotalCents = cards.reduce((s, c) => s + Math.max(0, c.totalDebtCents ?? 0), 0);
     const totalAssetsCents = Math.max(0, checkingTotalCents) + reservesTotalCents + investmentsTotalCents;
+    const netBankCents = checkingTotalCents + reservesTotalCents + investmentsTotalCents - cardDebtTotalCents;
 
     return {
       accounts,
@@ -139,7 +147,9 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
       checkingTotalCents,
       reservesTotalCents,
       investmentsTotalCents,
+      cardDebtTotalCents,
       totalAssetsCents,
+      netBankCents,
     };
   }, [overview, bank, cycleInvoices, monthTransactions]);
 
@@ -176,23 +186,34 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
   const activeInvoice = selectedCardId ? data.invoiceByCard.get(selectedCardId) || null : null;
   const selectedCard = selectedCardId ? data.cards.find((c) => c.id === selectedCardId) || null : null;
 
-  const handleTogglePaid = async (inv: InvoiceCycle) => {
+  const cashAccountsInBook = useMemo(
+    () => (overview?.accounts || []).filter((a) => a.type !== "card"),
+    [overview?.accounts]
+  );
+
+  const handleReopenInvoice = async (inv: InvoiceCycle) => {
     setBusyInvoice(true);
-    const prevStatus = inv.status;
-    const nextStatus: InvoiceStatus = inv.status === "paid" ? "open" : "paid";
     try {
-      await api.setInvoiceStatus(activeBookId, inv.cardId, inv.cycleKey, nextStatus);
+      await api.reopenInvoice(activeBookId, inv.cardId, inv.cycleKey);
       await loadCycle(cycle);
       await refresh();
-      showToast({
-        text: nextStatus === "paid" ? `Fatura ${inv.cardName} marcada como paga` : `Fatura ${inv.cardName} reaberta`,
-        undoLabel: "Desfazer",
-        onUndo: async () => {
-          await api.setInvoiceStatus(activeBookId, inv.cardId, inv.cycleKey, prevStatus);
-          await loadCycle(cycle);
-          await refresh();
-        },
-      });
+      showToast({ text: `Fatura ${inv.cardName} reaberta e pagamentos estornados à conta pagadora.`, tone: "info" });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    } finally {
+      setBusyInvoice(false);
+    }
+  };
+
+  const handleUndoPayment = async (paymentId: string) => {
+    setBusyInvoice(true);
+    try {
+      await api.undoInvoicePayment(activeBookId, paymentId);
+      await loadCycle(cycle);
+      await refresh();
+      showToast({ text: "Pagamento desfeito e valor devolvido à conta pagadora.", tone: "success" });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
     } finally {
       setBusyInvoice(false);
     }
@@ -345,14 +366,20 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
           {/* Card Consolidado do Banco com barra segmentada */}
           <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-folio-muted">Total em {bank.name}</span>
+              <span className="text-xs font-semibold text-folio-muted">Patrimônio líquido em {bank.name}</span>
               <span className="text-xs text-folio-muted tabular-nums">
                 {data.cards.length} cartão(ões) · {data.reserves.length} reserva(s)
               </span>
             </div>
-            <div className="text-2xl font-bold tabular-nums text-folio-text">
-              {formatBRL(data.checkingTotalCents + data.reservesTotalCents + data.investmentsTotalCents)}
+            <div className={`text-2xl font-bold tabular-nums ${data.netBankCents < 0 ? "text-folio-despesa" : "text-folio-text"}`}>
+              {formatBRL(data.netBankCents)}
             </div>
+            {data.cardDebtTotalCents > 0 && (
+              <div className="text-[11px] font-semibold text-folio-muted tabular-nums flex items-center justify-between">
+                <span>Ativos: {formatBRL(data.checkingTotalCents + data.reservesTotalCents + data.investmentsTotalCents)}</span>
+                <span className="text-folio-despesa">Passivos cartões: -{formatBRL(data.cardDebtTotalCents)}</span>
+              </div>
+            )}
             <div className="w-full h-2.5 rounded-full bg-folio-subtle overflow-hidden flex gap-0.5">
               {segments.map((seg) => {
                 const pct = data.totalAssetsCents > 0 ? Math.round((seg.cents / data.totalAssetsCents) * 100) : 0;
@@ -560,27 +587,76 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
                     <div className="text-xs text-folio-muted tabular-nums">
                       Ciclo: {activeInvoice.periodStart.split("-").reverse().join("/")} → {activeInvoice.periodEnd.split("-").reverse().join("/")} · Vencimento {activeInvoice.dueDate.split("-").reverse().join("/")}
                     </div>
+                    <div className="text-[11px] font-semibold text-folio-text-sec tabular-nums flex flex-wrap items-center gap-3 pt-0.5">
+                      <span>Dívida total cartão: {formatBRL(Math.max(0, activeInvoice.totalCardDebtCents))}</span>
+                      <span>· Limite disponível: <strong className="text-folio-text">{formatBRL(activeInvoice.availableLimitCents)}</strong></span>
+                      {activeInvoice.paidCents > 0 && (
+                        <span className="text-folio-receita">· Pago no ciclo: {formatBRL(activeInvoice.paidCents)}</span>
+                      )}
+                      {activeInvoice.creditBalanceCents > 0 && (
+                        <span className="text-folio-receita">· Crédito positivo: +{formatBRL(activeInvoice.creditBalanceCents)}</span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="text-right space-y-2">
                     <div className="text-2xl font-extrabold tabular-nums text-folio-text">
-                      {formatBRL(activeInvoice.totalCents)}
+                      {formatBRL(activeInvoice.status === "paid" ? activeInvoice.totalCents : activeInvoice.remainingCents)}
                     </div>
-                    <button
-                      type="button"
-                      disabled={busyInvoice}
-                      onClick={() => handleTogglePaid(activeInvoice)}
-                      className={`folio-btn min-h-[30px] px-3.5 py-1.5 text-xs font-bold ${
-                        activeInvoice.status === "paid"
-                          ? "bg-folio-surface border border-folio-line-strong text-folio-text"
-                          : "bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent"
-                      }`}
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      {activeInvoice.status === "paid" ? "Reabrir fatura" : "Marcar como paga"}
-                    </button>
+                    {activeInvoice.paidCents > 0 && activeInvoice.status !== "paid" && (
+                      <div className="text-[11px] text-folio-muted tabular-nums">
+                        Total {formatBRL(activeInvoice.totalCents)} · Restante {formatBRL(activeInvoice.remainingCents)}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-end gap-2">
+                      {activeInvoice.status === "paid" ? (
+                        <button
+                          type="button"
+                          disabled={busyInvoice}
+                          onClick={() => handleReopenInvoice(activeInvoice)}
+                          className="folio-btn min-h-[30px] px-3.5 py-1.5 text-xs font-bold bg-folio-surface border border-folio-line-strong text-folio-text"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Reabrir fatura
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyInvoice}
+                          onClick={() => setPayInvoiceModal(activeInvoice)}
+                          className="folio-btn min-h-[30px] px-3.5 py-1.5 text-xs font-bold bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {activeInvoice.paidCents > 0 ? "Pagar restante / antecipar" : "Pagar fatura"}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
+
+                {activeInvoice.payments.length > 0 && (
+                  <div className="pt-2 border-t border-folio-line/70 space-y-1.5">
+                    <div className="text-[11px] font-bold text-folio-muted">Pagamentos registrados neste ciclo</div>
+                    {activeInvoice.payments.map((p) => (
+                      <div key={p.id} className="flex items-center justify-between text-xs bg-folio-surface/80 rounded-lg px-3 py-1.5 border border-folio-line">
+                        <span className="text-folio-text-sec tabular-nums">
+                          {p.date.split("-").reverse().join("/")} · via <strong className="text-folio-text">{p.sourceAccountName}</strong>
+                        </span>
+                        <div className="flex items-center gap-2.5">
+                          <span className="font-bold tabular-nums text-folio-receita">-{formatBRL(p.amountCents)}</span>
+                          <button
+                            type="button"
+                            disabled={busyInvoice}
+                            onClick={() => handleUndoPayment(p.id)}
+                            className="text-[11px] font-semibold text-folio-despesa hover:underline cursor-pointer"
+                          >
+                            Desfazer
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="px-5 py-3 border-b border-folio-line flex flex-wrap items-center justify-between gap-3">
@@ -634,17 +710,19 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
                         </div>
                       </div>
                       <div className="flex items-center gap-3 shrink-0" onClick={(e) => e.stopPropagation()}>
-                        <span className="text-xs font-bold tabular-nums text-folio-text">
-                          {formatBRL(tx.amountCents)}
+                        <span className={`text-xs font-bold tabular-nums ${tx.kind === "income" ? "text-folio-receita" : "text-folio-text"}`}>
+                          {tx.kind === "income" ? "- " : ""}{formatBRL(tx.amountCents)}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => handleRefund(tx.id)}
-                          className="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-folio-elevated border border-folio-line-strong text-folio-text-sec hover:text-folio-text inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          {tx.refunded ? "Restaurar" : "Estornar"}
-                        </button>
+                        {tx.kind === "expense" && (
+                          <button
+                            type="button"
+                            onClick={() => handleRefund(tx.id)}
+                            className="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-folio-elevated border border-folio-line-strong text-folio-text-sec hover:text-folio-text inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            {tx.refunded ? "Restaurar" : "Estornar"}
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -759,6 +837,13 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
                         <div className="flex items-center justify-end gap-2">
                           <button
                             type="button"
+                            onClick={() => setReconcileModal({ kind: "reserve", item: r })}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-folio-surface border border-folio-line-strong text-folio-text-sec hover:text-folio-text cursor-pointer"
+                          >
+                            Atualizar saldo
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setMoveModal({ reserve: r, action: "resgate" })}
                             className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-folio-surface border border-folio-line-strong text-folio-text hover:bg-folio-subtle cursor-pointer"
                           >
@@ -830,15 +915,32 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
                                 {diff >= 0 ? "+" : ""}{pct}%
                               </span>
                             </td>
-                            <td className="py-2.5 px-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteInvestment(inv.id, inv.name)}
-                                aria-label={`Remover ${inv.name}`}
-                                className="p-1 rounded text-folio-despesa hover:bg-folio-despesa-soft cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setReconcileModal({ kind: "investment", item: inv })}
+                                  className="px-2 py-1 rounded text-[11px] font-semibold bg-folio-elevated border border-folio-line-strong text-folio-text-sec hover:text-folio-text cursor-pointer"
+                                >
+                                  Atualizar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRedeemInvModal(inv)}
+                                  disabled={inv.currentCents <= 0}
+                                  className="px-2 py-1 rounded text-[11px] font-semibold bg-folio-elevated border border-folio-line-strong text-folio-text hover:bg-folio-subtle disabled:opacity-40 cursor-pointer"
+                                >
+                                  Resgatar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteInvestment(inv.id, inv.name)}
+                                  aria-label={`Remover ${inv.name}`}
+                                  className="p-1 rounded text-folio-despesa hover:bg-folio-despesa-soft cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -882,11 +984,57 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
         />
       )}
 
+      {payInvoiceModal && (
+        <PayInvoiceModal
+          bookId={activeBookId}
+          invoice={payInvoiceModal}
+          cashAccounts={cashAccountsInBook}
+          defaultSourceAccountId={primaryChecking?.id || cashAccountsInBook[0]?.id || ""}
+          onClose={() => setPayInvoiceModal(null)}
+          onSaved={async () => {
+            setPayInvoiceModal(null);
+            await loadCycle(cycle);
+            await refresh();
+            showToast({ text: "Pagamento da fatura registrado na conta pagadora.", tone: "success" });
+          }}
+        />
+      )}
+
+      {reconcileModal && (
+        <ReconcileBalanceModal
+          bookId={activeBookId}
+          target={reconcileModal}
+          onClose={() => setReconcileModal(null)}
+          onSaved={async () => {
+            setReconcileModal(null);
+            await refresh();
+            showToast({ text: "Saldo/rendimento atualizado no Patrimônio Líquido.", tone: "success" });
+          }}
+        />
+      )}
+
+      {redeemInvModal && (
+        <RedeemInvestmentModal
+          bookId={activeBookId}
+          investment={redeemInvModal}
+          cashAccounts={cashAccountsInBook}
+          defaultCheckingId={redeemInvModal.checkingAccountId || primaryChecking?.id || cashAccountsInBook[0]?.id || ""}
+          onClose={() => setRedeemInvModal(null)}
+          onSaved={async () => {
+            setRedeemInvModal(null);
+            await refresh();
+            showToast({ text: "Resgate transferido para a Conta corrente.", tone: "success" });
+          }}
+        />
+      )}
+
       {showNewInvestment && (
         <NewInvestmentModal
           bookId={activeBookId}
           bankId={bank.id}
           bankName={bank.name}
+          cashAccounts={cashAccountsInBook}
+          defaultCheckingId={primaryChecking?.id || cashAccountsInBook[0]?.id || ""}
           onClose={() => setShowNewInvestment(false)}
           onSaved={async () => {
             setShowNewInvestment(false);
@@ -1077,17 +1225,23 @@ function NewInvestmentModal({
   bookId,
   bankId,
   bankName,
+  cashAccounts,
+  defaultCheckingId,
   onClose,
   onSaved,
 }: {
   bookId: string;
   bankId: string;
   bankName: string;
+  cashAccounts: Account[];
+  defaultCheckingId: string;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [type, setType] = useState<InvestmentType>("cdb");
+  const [fundingMode, setFundingMode] = useState<"apply_from_checking" | "initial_balance">("apply_from_checking");
+  const [checkingAccountId, setCheckingAccountId] = useState(defaultCheckingId);
   const [appliedReais, setAppliedReais] = useState("");
   const [currentReais, setCurrentReais] = useState("");
   const [yieldInfo, setYieldInfo] = useState("");
@@ -1108,6 +1262,8 @@ function NewInvestmentModal({
         appliedCents,
         currentCents,
         yieldInfo: yieldInfo.trim() || null,
+        fundingMode,
+        checkingAccountId: fundingMode === "apply_from_checking" ? checkingAccountId : null,
       });
       await onSaved();
     } catch (error) {
@@ -1127,6 +1283,42 @@ function NewInvestmentModal({
           </button>
         </div>
         <form onSubmit={submit} className="space-y-3.5 text-xs">
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-folio-subtle">
+            <button
+              type="button"
+              onClick={() => setFundingMode("apply_from_checking")}
+              className={`py-2 px-2.5 rounded-lg font-bold transition cursor-pointer ${
+                fundingMode === "apply_from_checking" ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted"
+              }`}
+            >
+              Nova aplicação (debita CC)
+            </button>
+            <button
+              type="button"
+              onClick={() => setFundingMode("initial_balance")}
+              className={`py-2 px-2.5 rounded-lg font-bold transition cursor-pointer ${
+                fundingMode === "initial_balance" ? "bg-folio-surface text-folio-text shadow-xs" : "text-folio-muted"
+              }`}
+            >
+              Já possuía (saldo inicial)
+            </button>
+          </div>
+          {fundingMode === "apply_from_checking" && cashAccounts.length > 0 && (
+            <div>
+              <label className="block font-semibold text-folio-text-sec mb-1">Conta de origem</label>
+              <select
+                value={checkingAccountId}
+                onChange={(e) => setCheckingAccountId(e.target.value)}
+                className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm text-folio-text"
+              >
+                {cashAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.name} ({formatBRL(acc.balanceCents)})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div>
             <label className="block font-semibold text-folio-text-sec mb-1">Nome do ativo</label>
             <input
@@ -1192,6 +1384,287 @@ function NewInvestmentModal({
             </button>
             <button type="submit" disabled={busy} className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs font-bold">
               {busy ? "Salvando..." : "Salvar investimento"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function PayInvoiceModal({
+  bookId,
+  invoice,
+  cashAccounts,
+  defaultSourceAccountId,
+  onClose,
+  onSaved,
+}: {
+  bookId: string;
+  invoice: InvoiceCycle;
+  cashAccounts: Account[];
+  defaultSourceAccountId: string;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [sourceAccountId, setSourceAccountId] = useState(defaultSourceAccountId);
+  const [amountReais, setAmountReais] = useState(((invoice.remainingCents || invoice.totalCents) / 100).toFixed(2));
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr("");
+    try {
+      const amountCents = Math.round((parseFloat(amountReais.replace(",", ".")) || 0) * 100);
+      if (amountCents <= 0) throw new Error("Informe um valor maior que zero.");
+      await api.payInvoice(bookId, invoice.cardId, invoice.cycleKey, {
+        sourceAccountId,
+        amountCents,
+        date,
+      });
+      await onSaved();
+    } catch (error) {
+      setErr((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+      <div className="bg-folio-surface border border-folio-line rounded-2xl w-full max-w-md p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-bold text-folio-text">Pagar fatura · {invoice.cardName}</h3>
+          <button type="button" onClick={onClose} className="p-1 text-folio-muted hover:text-folio-text cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="text-xs text-folio-muted tabular-nums">
+          Ciclo {invoice.cycleKey} · Restante <strong className="text-folio-text">{formatBRL(invoice.remainingCents)}</strong> (transferência neutra, sem duplicar despesas)
+        </div>
+        <form onSubmit={submit} className="space-y-3.5 text-xs">
+          <div>
+            <label className="block font-semibold text-folio-text-sec mb-1">Conta pagadora</label>
+            <select
+              required
+              value={sourceAccountId}
+              onChange={(e) => setSourceAccountId(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm text-folio-text"
+            >
+              {cashAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.name} ({formatBRL(acc.balanceCents)})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-folio-text-sec mb-1">Valor (R$) — total, parcial ou antecipado</label>
+              <input
+                required
+                type="number"
+                step="0.01"
+                value={amountReais}
+                onChange={(e) => setAmountReais(e.target.value)}
+                className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm tabular-nums text-folio-text"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-folio-text-sec mb-1">Data do pagamento</label>
+              <input
+                required
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm tabular-nums text-folio-text"
+              />
+            </div>
+          </div>
+          {err && <div className="text-xs text-folio-despesa font-semibold">{err}</div>}
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={onClose} className="folio-btn px-4 py-2 bg-folio-elevated border border-folio-line-strong text-folio-text text-xs">
+              Cancelar
+            </button>
+            <button type="submit" disabled={busy} className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs font-bold">
+              {busy ? "Pagando..." : "Confirmar pagamento"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function ReconcileBalanceModal({
+  bookId,
+  target,
+  onClose,
+  onSaved,
+}: {
+  bookId: string;
+  target: { kind: "reserve"; item: Reserve } | { kind: "investment"; item: Investment };
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const currentCents = target.kind === "reserve" ? target.item.balanceCents : target.item.currentCents;
+  const [valReais, setValReais] = useState((currentCents / 100).toFixed(2));
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr("");
+    try {
+      const nextCents = Math.round((parseFloat(valReais.replace(",", ".")) || 0) * 100);
+      if (target.kind === "reserve") {
+        await api.reconcileReserve(bookId, target.item.id, { newBalanceCents: nextCents, note: note.trim() || undefined });
+      } else {
+        await api.reconcileInvestment(bookId, target.item.id, { newCurrentCents: nextCents, note: note.trim() || undefined });
+      }
+      await onSaved();
+    } catch (error) {
+      setErr((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+      <div className="bg-folio-surface border border-folio-line rounded-2xl w-full max-w-sm p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-bold text-folio-text">Atualizar saldo / rendimento</h3>
+          <button type="button" onClick={onClose} className="p-1 text-folio-muted hover:text-folio-text cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="text-xs text-folio-muted tabular-nums">
+          <strong className="text-folio-text">{target.item.name}</strong> · Atual {formatBRL(currentCents)} (diferença entra como Ganho Patrimonial sem inflar Receitas)
+        </div>
+        <form onSubmit={submit} className="space-y-3.5 text-xs">
+          <div>
+            <label className="block font-semibold text-folio-text-sec mb-1">Novo saldo real no banco (R$)</label>
+            <input
+              required
+              type="number"
+              step="0.01"
+              value={valReais}
+              onChange={(e) => setValReais(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm tabular-nums text-folio-text"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-folio-text-sec mb-1">Observação (opcional)</label>
+            <input
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Ex.: Rendimento CDI do mês"
+              className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm text-folio-text"
+            />
+          </div>
+          {err && <div className="text-xs text-folio-despesa font-semibold">{err}</div>}
+          <div className="flex justify-end gap-2 pt-1">
+            <button type="button" onClick={onClose} className="folio-btn px-4 py-2 bg-folio-elevated border border-folio-line-strong text-folio-text text-xs">
+              Cancelar
+            </button>
+            <button type="submit" disabled={busy} className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs font-bold">
+              {busy ? "Salvando..." : "Atualizar saldo"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function RedeemInvestmentModal({
+  bookId,
+  investment,
+  cashAccounts,
+  defaultCheckingId,
+  onClose,
+  onSaved,
+}: {
+  bookId: string;
+  investment: Investment;
+  cashAccounts: Account[];
+  defaultCheckingId: string;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [checkingAccountId, setCheckingAccountId] = useState(defaultCheckingId);
+  const [valReais, setValReais] = useState((investment.currentCents / 100).toFixed(2));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr("");
+    try {
+      const amountCents = Math.round((parseFloat(valReais.replace(",", ".")) || 0) * 100);
+      if (amountCents <= 0) throw new Error("Informe um valor maior que zero.");
+      await api.redeemInvestment(bookId, investment.id, { amountCents, checkingAccountId });
+      await onSaved();
+    } catch (error) {
+      setErr((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+      <div className="bg-folio-surface border border-folio-line rounded-2xl w-full max-w-sm p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-bold text-folio-text">Resgatar · {investment.name}</h3>
+          <button type="button" onClick={onClose} className="p-1 text-folio-muted hover:text-folio-text cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="text-xs text-folio-muted tabular-nums">
+          Disponível: <strong className="text-folio-text">{formatBRL(investment.currentCents)}</strong>
+        </div>
+        <form onSubmit={submit} className="space-y-3.5 text-xs">
+          <div>
+            <label className="block font-semibold text-folio-text-sec mb-1">Conta de destino</label>
+            <select
+              required
+              value={checkingAccountId}
+              onChange={(e) => setCheckingAccountId(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm text-folio-text"
+            >
+              {cashAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.name} ({formatBRL(acc.balanceCents)})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block font-semibold text-folio-text-sec mb-1">Valor do resgate (R$)</label>
+            <input
+              required
+              type="number"
+              step="0.01"
+              value={valReais}
+              onChange={(e) => setValReais(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm tabular-nums text-folio-text"
+            />
+          </div>
+          {err && <div className="text-xs text-folio-despesa font-semibold">{err}</div>}
+          <div className="flex justify-end gap-2 pt-1">
+            <button type="button" onClick={onClose} className="folio-btn px-4 py-2 bg-folio-elevated border border-folio-line-strong text-folio-text text-xs">
+              Cancelar
+            </button>
+            <button type="submit" disabled={busy} className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs font-bold">
+              {busy ? "Resgatando..." : "Confirmar resgate"}
             </button>
           </div>
         </form>

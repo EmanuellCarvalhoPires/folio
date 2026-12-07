@@ -18,6 +18,8 @@ export function ReservasScreen() {
   const [bankFilter, setBankFilter] = useState("todos");
   const [historyFilter, setHistoryFilter] = useState<"todos" | "aporte" | "resgate">("todos");
   const [moveModal, setMoveModal] = useState<{ reserve: Reserve; action: "aporte" | "resgate" } | null>(null);
+  const [reconcileReserve, setReconcileReserve] = useState<Reserve | null>(null);
+  const [reconcileVal, setReconcileVal] = useState("");
   const [showNewReserve, setShowNewReserve] = useState(false);
 
   if (!overview) return null;
@@ -78,6 +80,16 @@ export function ReservasScreen() {
             <span>Voltar para Reservas · <strong className="text-folio-text">{selectedReserve.name}</strong> ({bank?.name || "Banco"})</span>
           </button>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setReconcileReserve(selectedReserve);
+                setReconcileVal((selectedReserve.balanceCents / 100).toFixed(2));
+              }}
+              className="folio-btn min-h-9 px-3.5 py-2 bg-folio-elevated border border-folio-line-strong text-folio-text-sec text-xs"
+            >
+              Atualizar saldo
+            </button>
             <button
               type="button"
               onClick={() => setMoveModal({ reserve: selectedReserve, action: "resgate" })}
@@ -259,6 +271,53 @@ export function ReservasScreen() {
               setMoveModal(null);
             }}
           />
+        )}
+
+        {reconcileReserve && (
+          <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+            <div className="bg-folio-surface border border-folio-line rounded-2xl w-full max-w-sm p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-folio-text">Atualizar saldo / rendimento</h3>
+                <button type="button" onClick={() => setReconcileReserve(null)} className="p-1 text-folio-muted hover:text-folio-text cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="text-xs text-folio-muted tabular-nums">
+                <strong className="text-folio-text">{reconcileReserve.name}</strong> · Atual {formatBRL(reconcileReserve.balanceCents)}
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const nextCents = Math.round((parseFloat(reconcileVal.replace(",", ".")) || 0) * 100);
+                  await api.reconcileReserve(activeBookId, reconcileReserve.id, { newBalanceCents: nextCents });
+                  await refresh();
+                  setReconcileReserve(null);
+                  showToast({ text: "Saldo/rendimento atualizado no Patrimônio Líquido." });
+                }}
+                className="space-y-3.5 text-xs"
+              >
+                <div>
+                  <label className="block font-semibold text-folio-text-sec mb-1">Novo saldo real no banco (R$)</label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    value={reconcileVal}
+                    onChange={(e) => setReconcileVal(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl bg-folio-elevated border border-folio-line-strong text-sm tabular-nums text-folio-text"
+                  />
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button type="button" onClick={() => setReconcileReserve(null)} className="folio-btn px-4 py-2 bg-folio-elevated border border-folio-line-strong text-folio-text text-xs">
+                    Cancelar
+                  </button>
+                  <button type="submit" className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs font-bold">
+                    Atualizar saldo
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
         )}
       </div>
     );

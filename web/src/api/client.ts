@@ -9,9 +9,11 @@ import type {
   InvoiceStatus,
   McpTokenInfo,
   MonthSummary,
+  PatrimonySummary,
   Reserve,
   Tag,
   Transaction,
+  TransactionStatus,
   User,
 } from "@folio/shared";
 import { cloudTransport } from "./cloudTransport";
@@ -31,6 +33,7 @@ const request = cloudTransport.request;
 export interface BookWithStats extends Book {
   totalBalanceCents: number;
   bankCount: number;
+  patrimony: PatrimonySummary;
 }
 
 export interface OverviewResponse {
@@ -44,6 +47,7 @@ export interface OverviewResponse {
   transactions: Transaction[];
   invoices: InvoiceCycle[];
   summary: MonthSummary;
+  patrimony: PatrimonySummary;
 }
 
 export interface ServerPublicConfig {
@@ -100,10 +104,18 @@ export const api = {
     request<{ transaction: Transaction; createdCount: number }>(`/api/books/${bookId}/transactions`, { method: "POST", body: JSON.stringify(data) }),
   updateTransaction: (bookId: string, txId: string, data: Record<string, unknown>) =>
     request<{ transaction: Transaction }>(`/api/books/${bookId}/transactions/${txId}`, { method: "PATCH", body: JSON.stringify(data) }),
+  setTransactionStatus: (bookId: string, txId: string, status: TransactionStatus) =>
+    request<{ transaction: Transaction }>(`/api/books/${bookId}/transactions/${txId}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    }),
   deleteTransaction: (bookId: string, txId: string) =>
     request<{ ok: boolean }>(`/api/books/${bookId}/transactions/${txId}`, { method: "DELETE" }),
-  toggleRefund: (bookId: string, txId: string) =>
-    request<{ transaction: Transaction }>(`/api/books/${bookId}/transactions/${txId}/refund`, { method: "POST" }),
+  toggleRefund: (bookId: string, txId: string, opts?: { amountCents?: number; date?: string }) =>
+    request<{ transaction: Transaction; refundTransaction?: Transaction }>(
+      `/api/books/${bookId}/transactions/${txId}/refund`,
+      { method: "POST", body: opts ? JSON.stringify(opts) : undefined }
+    ),
   settleInstallments: (bookId: string, groupId: string) =>
     request<{ ok: boolean }>(`/api/books/${bookId}/installments/${groupId}/settle`, { method: "POST" }),
   stopRecurrence: (bookId: string, groupId: string) =>
@@ -114,13 +126,45 @@ export const api = {
 
   getInvoices: (bookId: string, cycle: string) =>
     request<{ cycle: string; invoices: InvoiceCycle[] }>(`/api/books/${bookId}/invoices?cycle=${cycle}`),
-  setInvoiceStatus: (bookId: string, cardId: string, cycleKey: string, status: InvoiceStatus) =>
-    request<{ ok: boolean }>(`/api/books/${bookId}/invoices/${cardId}/${cycleKey}`, { method: "PATCH", body: JSON.stringify({ status }) }),
+  payInvoice: (
+    bookId: string,
+    cardId: string,
+    cycleKey: string,
+    data: { sourceAccountId?: string; amountCents?: number; date?: string }
+  ) =>
+    request<{ paymentId: string; invoice: InvoiceCycle; summary: string }>(
+      `/api/books/${bookId}/invoices/${cardId}/${cycleKey}/pay`,
+      { method: "POST", body: JSON.stringify(data) }
+    ),
+  reopenInvoice: (bookId: string, cardId: string, cycleKey: string) =>
+    request<{ ok: boolean; invoice: InvoiceCycle }>(`/api/books/${bookId}/invoices/${cardId}/${cycleKey}/reopen`, {
+      method: "POST",
+    }),
+  undoInvoicePayment: (bookId: string, paymentId: string) =>
+    request<{ ok: boolean; invoice?: InvoiceCycle }>(`/api/books/${bookId}/invoices/payments/${paymentId}`, {
+      method: "DELETE",
+    }),
+  setInvoiceStatus: (
+    bookId: string,
+    cardId: string,
+    cycleKey: string,
+    status: InvoiceStatus,
+    opts?: { sourceAccountId?: string; amountCents?: number; date?: string }
+  ) =>
+    request<{ ok: boolean; invoice: InvoiceCycle }>(`/api/books/${bookId}/invoices/${cardId}/${cycleKey}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status, ...opts }),
+    }),
 
   createReserve: (bookId: string, data: Record<string, unknown>) =>
     request<{ reserve: Reserve }>(`/api/books/${bookId}/reserves`, { method: "POST", body: JSON.stringify(data) }),
   updateReserve: (bookId: string, reserveId: string, data: Record<string, unknown>) =>
     request<{ reserve: Reserve }>(`/api/books/${bookId}/reserves/${reserveId}`, { method: "PATCH", body: JSON.stringify(data) }),
+  reconcileReserve: (bookId: string, reserveId: string, data: { newBalanceCents: number; note?: string; date?: string }) =>
+    request<{ reserve: Reserve; deltaCents: number }>(`/api/books/${bookId}/reserves/${reserveId}/reconcile`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   moveReserve: (bookId: string, reserveId: string, action: "aporte" | "resgate", amountCents: number) =>
     request<{ reserve: Reserve }>(`/api/books/${bookId}/reserves/${reserveId}/move`, { method: "POST", body: JSON.stringify({ action, amountCents }) }),
   deleteReserve: (bookId: string, reserveId: string) =>
@@ -128,6 +172,24 @@ export const api = {
 
   createInvestment: (bookId: string, data: Record<string, unknown>) =>
     request<{ investment: Investment }>(`/api/books/${bookId}/investments`, { method: "POST", body: JSON.stringify(data) }),
+  redeemInvestment: (
+    bookId: string,
+    investmentId: string,
+    data: { amountCents: number; checkingAccountId?: string; date?: string }
+  ) =>
+    request<{ investment: Investment; transactionId: string }>(`/api/books/${bookId}/investments/${investmentId}/redeem`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  reconcileInvestment: (
+    bookId: string,
+    investmentId: string,
+    data: { newCurrentCents: number; note?: string; date?: string }
+  ) =>
+    request<{ investment: Investment; deltaCents: number }>(
+      `/api/books/${bookId}/investments/${investmentId}/reconcile`,
+      { method: "POST", body: JSON.stringify(data) }
+    ),
   deleteInvestment: (bookId: string, investmentId: string) =>
     request<{ ok: boolean }>(`/api/books/${bookId}/investments/${investmentId}`, { method: "DELETE" }),
 

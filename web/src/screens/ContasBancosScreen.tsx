@@ -27,8 +27,9 @@ export function ContasBancosScreen() {
   const activeCardBank = activeCard?.bankId ? bankById.get(activeCard.bankId) : null;
   const activeCardInv = activeCard ? invoiceByCard.get(activeCard.id) : null;
 
-  const totalPatrimony = accounts.filter((a) => a.type !== "card").reduce((s, a) => s + a.balanceCents, 0);
-  const totalInvoices = overview.invoices.filter((i) => i.status !== "paid").reduce((s, i) => s + i.totalCents, 0);
+  const patrimony = overview.patrimony;
+  const totalLiquidity = patrimony.liquidityCents;
+  const totalOpenInvoices = patrimony.openInvoicesCents;
 
   return (
     <div className="space-y-6">
@@ -39,15 +40,36 @@ export function ContasBancosScreen() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-5 px-4 py-2 rounded-xl bg-folio-surface border border-folio-line">
+          <div className="flex flex-wrap items-center gap-4 px-4 py-2 rounded-xl bg-folio-surface border border-folio-line">
             <div>
-              <div className="text-[11px] font-medium text-folio-muted">Patrimônio em contas</div>
-              <div className="text-sm font-bold tabular-nums text-folio-text">{formatBRL(totalPatrimony)}</div>
+              <div className="text-[11px] font-medium text-folio-muted">Patrimônio Líquido</div>
+              <div className={`text-sm font-bold tabular-nums ${patrimony.netWorthCents < 0 ? "text-folio-despesa" : "text-folio-text"}`}>
+                {formatBRL(patrimony.netWorthCents)}
+              </div>
             </div>
             <div className="w-px h-7 bg-folio-line" />
             <div>
-              <div className="text-[11px] font-medium text-folio-muted">Faturas em aberto</div>
-              <div className="text-sm font-bold tabular-nums text-folio-text">{formatBRL(totalInvoices)}</div>
+              <div className="text-[11px] font-medium text-folio-muted">Liquidez</div>
+              <div className="text-sm font-bold tabular-nums text-folio-text">{formatBRL(totalLiquidity)}</div>
+            </div>
+            <div className="w-px h-7 bg-folio-line" />
+            <div>
+              <div className="text-[11px] font-medium text-folio-muted">Reservas + Invest.</div>
+              <div className="text-sm font-bold tabular-nums text-folio-receita">
+                {formatBRL(patrimony.reservesCents + patrimony.investmentsCents)}
+              </div>
+            </div>
+            <div className="w-px h-7 bg-folio-line" />
+            <div>
+              <div className="text-[11px] font-medium text-folio-muted">Passivos (Cartões)</div>
+              <div className="text-sm font-bold tabular-nums text-folio-despesa">{formatBRL(patrimony.liabilitiesCents)}</div>
+            </div>
+            <div className="w-px h-7 bg-folio-line" />
+            <div>
+              <div className="text-[11px] font-medium text-folio-muted">Livre após faturas</div>
+              <div className={`text-sm font-bold tabular-nums ${patrimony.freeBalanceAfterInvoicesCents < 0 ? "text-folio-aviso" : "text-folio-accent-text"}`} title={`Faturas em aberto: ${formatBRL(totalOpenInvoices)}`}>
+                {formatBRL(patrimony.freeBalanceAfterInvoicesCents)}
+              </div>
             </div>
           </div>
 
@@ -128,8 +150,12 @@ export function ContasBancosScreen() {
                   {activeCardBank.monogram}
                 </span>
                 <span className="font-bold text-folio-text">{activeCard.name} •••• {activeCard.last4}</span>
-                <span className="text-folio-muted">
-                  Limite {formatBRL(activeCard.limitCents || 0)} · Disponível {formatBRL(Math.max(0, (activeCard.limitCents || 0) - (activeCardInv?.totalCents || 0)))}
+                <span className="text-folio-muted tabular-nums">
+                  Limite {formatBRL(activeCard.limitCents || 0)} · Disponível{" "}
+                  <strong className="text-folio-text">
+                    {formatBRL(activeCard.availableLimitCents ?? Math.max(0, (activeCard.limitCents || 0) - (activeCardInv?.totalCents || 0)))}
+                  </strong>
+                  {" "}· Dívida total {formatBRL(Math.max(0, activeCard.totalDebtCents ?? activeCardInv?.totalCardDebtCents ?? 0))}
                 </span>
                 <span className="font-semibold text-folio-accent-text">
                   Melhor dia de compra: {(activeCard.closingDay || 10) + 1}

@@ -627,6 +627,319 @@ test("Folio API: isolamento cross-tenant em faturas, reservas, bancos e categori
   await app.close();
 });
 
+test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pagar/reabrir fatura, estorno parcial, previsto/efetivado, investimentos e 4 tools MCP", async () => {
+  const { app } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: false,
+    allowRegistration: true,
+  });
+
+  // 1. Cria usuário, livro, banco, CC (R$ 5.000) e Cartão (limite R$ 3.000, fecha 10, vence 17)
+  const reg = await app.inject({
+    method: "POST",
+    url: "/api/auth/register",
+    payload: { name: "Emanuell", email: "banco@folio.test", password: "password123" },
+  });
+  const jwt = reg.json().token as string;
+
+  const bookRes = await app.inject({
+    method: "POST",
+    url: "/api/books",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { name: "Real", type: "individual" },
+  });
+  const bookId = bookRes.json().book.id as string;
+
+  const bankRes = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/banks`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { name: "Nubank", slug: "nubank", monogram: "Nu", color: "#6A11B3" },
+  });
+  const bankId = bankRes.json().bank.id as string;
+
+  const ccRes = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/accounts`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { name: "Nubank CC", type: "checking", bankId, balanceCents: 500000 },
+  });
+  const ccId = ccRes.json().account.id as string;
+
+  const cc2Res = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/accounts`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { name: "Itaú CC", type: "checking", balanceCents: 100000 },
+  });
+  const cc2Id = cc2Res.json().account.id as string;
+
+  const cardRes = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/accounts`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { name: "Nubank Ultravioleta", type: "card", bankId, limitCents: 300000, closingDay: 10, dueDay: 17, last4: "4829" },
+  });
+  const cardId = cardRes.json().account.id as string;
+
+  // 2. Compra parcelada de R$ 1.200 em 4x (R$ 300/mês) em 2026-12-05 -> NÃO debita CC, consome R$ 1.200 do limite!
+  const buy = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/transactions`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      accountId: cardId,
+      kind: "expense",
+      description: "Notebook",
+      amountCents: 120000,
+      date: "2026-12-05",
+      installments: 4,
+    },
+  });
+  assert.equal(buy.statusCode, 201);
+  assert.equal(buy.json().createdCount, 4);
+  const firstParcelId = buy.json().transaction.id as string;
+
+  const ov1 = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  const ccAfterBuy = ov1.accounts.find((a: { id: string }) => a.id === ccId);
+  const cardAfterBuy = ov1.accounts.find((a: { id: string }) => a.id === cardId);
+  assert.equal(ccAfterBuy.balanceCents, 500000); // CC inalterada!
+  assert.equal(cardAfterBuy.totalDebtCents, 120000); // Dívida total inclui as 4 parcelas!
+  assert.equal(cardAfterBuy.availableLimitCents, 180000); // 3000 - 1200 = 1800!
+  assert.equal(ov1.patrimony.liquidityCents, 600000); // 5000 + 1000
+  assert.equal(ov1.patrimony.liabilitiesCents, 120000);
+  assert.equal(ov1.patrimony.netWorthCents, 480000); // 6000 - 1200
+  assert.equal(ov1.summary.expenseCents, 30000); // 1a parcela em dez/2026 (efetivada)
+
+  // 3. Pagamento parcial da fatura de dez/2026 (R$ 200 saindo da Nubank CC) -> sem duplicar despesa!
+  const pay1 = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/invoices/${cardId}/2026-12/pay`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { sourceAccountId: ccId, amountCents: 20000, date: "2026-12-07" },
+  });
+  assert.equal(pay1.statusCode, 200);
+  assert.equal(pay1.json().invoice.paidCents, 20000);
+  assert.equal(pay1.json().invoice.remainingCents, 10000);
+  assert.equal(pay1.json().invoice.status, "open");
+
+  const ov2 = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  assert.equal(ov2.accounts.find((a: { id: string }) => a.id === ccId).balanceCents, 480000);
+  assert.equal(ov2.accounts.find((a: { id: string }) => a.id === cardId).availableLimitCents, 200000); // +200 liberado
+  assert.equal(ov2.summary.expenseCents, 30000); // zero duplicação!
+  assert.equal(ov2.patrimony.netWorthCents, 480000); // patrimônio líquido inalterado!
+
+  // Reabrir fatura devolve R$ 200 à Nubank CC
+  const reopen = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/invoices/${cardId}/2026-12/reopen`,
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  assert.equal(reopen.statusCode, 200);
+  const ovReopen = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  assert.equal(ovReopen.accounts.find((a: { id: string }) => a.id === ccId).balanceCents, 500000);
+
+  // 4. Estorno parcial de R$ 100 na 1a parcela (crédito vinculado sem inflar Receitas!)
+  const partRef = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/transactions/${firstParcelId}/refund`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { amountCents: 10000, date: "2026-12-06" },
+  });
+  assert.equal(partRef.statusCode, 200);
+  assert.equal(partRef.json().transaction.refunded, false); // parcial ainda não marca total
+  const ovRef = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  assert.equal(ovRef.summary.incomeCents, 0); // estorno não infla Receitas!
+  assert.equal(ovRef.summary.expenseCents, 20000); // 300 - 100 = 200!
+  assert.equal(ovRef.invoices[0].totalCents, 20000);
+
+  // 5. Lançamento futuro (Previsto) não entra em Efetivados, entra em projected; efetivar 1 clique atualiza saldo
+  const futureTx = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/transactions`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      accountId: ccId,
+      kind: "expense",
+      description: "Conta futura",
+      amountCents: 50000,
+      date: "2026-12-28",
+    },
+  });
+  const futureTxId = futureTx.json().transaction.id as string;
+  assert.equal(futureTx.json().transaction.status, "pending");
+
+  const ovFut = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  assert.equal(ovFut.accounts.find((a: { id: string }) => a.id === ccId).balanceCents, 500000); // Saldo atual intacto
+  assert.equal(ovFut.accounts.find((a: { id: string }) => a.id === ccId).projectedBalanceCents, 450000); // Previsto desconta!
+  assert.equal(ovFut.summary.expenseCents, 20000); // Só efetivados
+  assert.equal(ovFut.summary.projected.expenseCents, 70000); // Com previstos
+
+  // Efetivar manualmente
+  await app.inject({
+    method: "PATCH",
+    url: `/api/books/${bookId}/transactions/${futureTxId}/status`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { status: "realized" },
+  });
+  const ovEff = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  assert.equal(ovEff.accounts.find((a: { id: string }) => a.id === ccId).balanceCents, 450000);
+  assert.equal(ovEff.summary.expenseCents, 70000);
+
+  // 6. Transferência entre contas + apagar transferência reverte os dois lados!
+  const tr = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/transfers`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { sourceAccountId: ccId, destinationAccountId: cc2Id, amountCents: 50000, date: "2026-12-07" },
+  });
+  const trId = tr.json().id as string;
+  await app.inject({
+    method: "DELETE",
+    url: `/api/books/${bookId}/transactions/${trId}`,
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  const ovAfterDelTr = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  assert.equal(ovAfterDelTr.accounts.find((a: { id: string }) => a.id === ccId).balanceCents, 450000);
+  assert.equal(ovAfterDelTr.accounts.find((a: { id: string }) => a.id === cc2Id).balanceCents, 100000);
+
+  // 7. Investimento via Nova Aplicação (debita CC) + Atualização de rendimento (ganho patrimonial) + Resgate
+  const invRes = await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/investments`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      bankId,
+      name: "CDB 110% CDI",
+      type: "cdb",
+      appliedCents: 100000,
+      currentCents: 100000,
+      fundingMode: "apply_from_checking",
+      checkingAccountId: ccId,
+      date: "2026-12-07",
+    },
+  });
+  assert.equal(invRes.statusCode, 201);
+  const invId = invRes.json().investment.id as string;
+
+  await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/investments/${invId}/reconcile`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { newCurrentCents: 115000, note: "Rendimento mensal" },
+  });
+  await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/investments/${invId}/redeem`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { amountCents: 50000, checkingAccountId: ccId, date: "2026-12-07" },
+  });
+
+  const ovInv = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json();
+  assert.equal(ovInv.accounts.find((a: { id: string }) => a.id === ccId).balanceCents, 400000); // 4500 - 1000 + 500
+  assert.equal(ovInv.patrimony.investmentsCents, 65000); // 1150 - 500
+  assert.equal(ovInv.summary.incomeCents, 0); // rendimento/resgate não infla Receitas!
+
+  // 8. MCP: 11 tools e novas tools (pagar_fatura, resumo_patrimonio, efetivar_lancamento)
+  const minted = await app.inject({
+    method: "POST",
+    url: "/api/mcp/tokens",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { label: "MCP Banking" },
+  });
+  const mcpToken = minted.json().rawToken as string;
+
+  const listTools = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  });
+  assert.equal(listTools.json().result.tools.length, 18);
+
+  const mcpPay = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "pagar_fatura",
+        arguments: { book: "Real", cardName: "Nubank Ultravioleta", cycle: "2026-12", sourceAccountName: "Itaú CC" },
+      },
+    },
+  });
+  assert.equal(mcpPay.json().result.isError, undefined);
+  assert.equal(mcpPay.json().result.structuredContent.invoiceStatus, "paid");
+
+  const mcpPat = await app.inject({
+    method: "POST",
+    url: "/mcp",
+    headers: { authorization: `Bearer ${mcpToken}` },
+    payload: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "resumo_patrimonio", arguments: { book: "Real" } },
+    },
+  });
+  assert.equal(mcpPat.json().result.isError, undefined);
+  assert.equal(mcpPat.json().result.structuredContent.patrimony.liquidityCents, 480000); // 4000 + (1000 - 200)
+
+  await app.close();
+});
+
 test("MCP ADR-0005: criar livro, banco, conta, cartão, categoria, etiqueta, reserva e aporte 100% via MCP", async () => {
   const demoPassword = randomBytes(18).toString("base64url");
   const { app } = await createApp({
@@ -688,7 +1001,7 @@ test("MCP ADR-0005: criar livro, banco, conta, cartão, categoria, etiqueta, res
   await app.close();
 });
 
-test("Saldo real: gasto no cartão subtrai da Conta corrente do mesmo banco, estorno devolve e lançamentos futuros não alteram saldo atual", async () => {
+test("Saldo real (ADR-0002 + ADR-0008): gasto no cartão não debita Conta corrente na compra, estorno em CC devolve saldo e futuros ficam Previstos", async () => {
   const demoPassword = randomBytes(18).toString("base64url");
   const { app, db } = await createApp({
     nodeEnv: "test",
@@ -702,7 +1015,7 @@ test("Saldo real: gasto no cartão subtrai da Conta corrente do mesmo banco, est
 
   const beforeNu = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
 
-  // 1. Gasto no Cartão Nubank hoje (ou passado) subtrai da Conta corrente Nubank
+  // 1. Gasto no Cartão Nubank NÃO altera saldo da Conta corrente Nubank (só entra na fatura/passivo)
   const createCardTx = await app.inject({
     method: "POST",
     url: "/api/books/book_pessoal/transactions",
@@ -716,31 +1029,47 @@ test("Saldo real: gasto no cartão subtrai da Conta corrente do mesmo banco, est
     },
   });
   assert.equal(createCardTx.statusCode, 201);
-  const cardTxId = createCardTx.json().transaction.id as string;
   const afterCard = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
-  assert.equal(afterCard!.balance_cents, beforeNu!.balance_cents - 15000);
+  assert.equal(afterCard!.balance_cents, beforeNu!.balance_cents);
 
-  // 2. Estorno no Cartão devolve o valor para a Conta corrente Nubank
+  // 2. Despesa Pix na Conta corrente debita CC; Estorno cria crédito vinculado e devolve saldo à CC; apagar não devolve em dobro
+  const createPix = await app.inject({
+    method: "POST",
+    url: "/api/books/book_pessoal/transactions",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      accountId: "acc_nu_cc",
+      kind: "expense",
+      description: "Pix Teste",
+      amountCents: 15000,
+      date: "2026-12-01",
+      isPix: true,
+    },
+  });
+  assert.equal(createPix.statusCode, 201);
+  const pixTxId = createPix.json().transaction.id as string;
+  const afterPix = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
+  assert.equal(afterPix!.balance_cents, beforeNu!.balance_cents - 15000);
+
   const refundRes = await app.inject({
     method: "POST",
-    url: `/api/books/book_pessoal/transactions/${cardTxId}/refund`,
+    url: `/api/books/book_pessoal/transactions/${pixTxId}/refund`,
     headers: { authorization: `Bearer ${jwt}` },
   });
   assert.equal(refundRes.statusCode, 200);
   const afterRefund = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
   assert.equal(afterRefund!.balance_cents, beforeNu!.balance_cents);
 
-  // 3. Apagar lançamento já estornado NÃO devolve em dobro
   const delRefunded = await app.inject({
     method: "DELETE",
-    url: `/api/books/book_pessoal/transactions/${cardTxId}`,
+    url: `/api/books/book_pessoal/transactions/${pixTxId}`,
     headers: { authorization: `Bearer ${jwt}` },
   });
   assert.equal(delRefunded.statusCode, 200);
   const afterDelRefunded = await db.get<{ balance_cents: number }>("SELECT balance_cents FROM accounts WHERE id = 'acc_nu_cc'");
   assert.equal(afterDelRefunded!.balance_cents, beforeNu!.balance_cents);
 
-  // 4. Receita futura (2027) e despesa futura no cartão (2027) NÃO alteram o saldo atual
+  // 3. Receita futura (2027) e despesa futura no cartão (2027) NÃO alteram o saldo atual
   const futureInc = await app.inject({
     method: "POST",
     url: "/api/books/book_pessoal/transactions",
@@ -754,6 +1083,7 @@ test("Saldo real: gasto no cartão subtrai da Conta corrente do mesmo banco, est
     },
   });
   assert.equal(futureInc.statusCode, 201);
+  assert.equal(futureInc.json().transaction.status, "pending");
   const futureCard = await app.inject({
     method: "POST",
     url: "/api/books/book_pessoal/transactions",

@@ -286,6 +286,24 @@ export async function registerApiRoutes(
     }
   });
 
+  // === PATRIMÔNIO (5 camadas + indicador auxiliar, ADR-0008) ===
+  app.get("/api/books/:bookId/patrimony", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId } = req.params as { bookId: string };
+    const q = req.query as { year?: string; month?: string };
+    try {
+      return await ledger.getPatrimonySummary(
+        user.id,
+        bookId,
+        q.year ? Number(q.year) : undefined,
+        q.month ? Number(q.month) : undefined
+      );
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
   // === INVESTIMENTOS ===
   app.post("/api/books/:bookId/investments", async (req, reply) => {
     const user = await requireUser(req, reply);
@@ -299,12 +317,53 @@ export async function registerApiRoutes(
         appliedCents: z.number().int().min(0),
         currentCents: z.number().int().min(0),
         yieldInfo: z.string().nullable().optional(),
+        fundingMode: z.enum(["initial_balance", "apply_from_checking"]).default("initial_balance"),
+        checkingAccountId: z.string().nullable().optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       })
       .safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Dados do investimento inválidos." });
     try {
       const investment = await ledger.createInvestment(user.id, bookId, body.data);
       return reply.code(201).send({ investment });
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
+  app.post("/api/books/:bookId/investments/:investmentId/redeem", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, investmentId } = req.params as { bookId: string; investmentId: string };
+    const body = z
+      .object({
+        amountCents: z.number().int().positive(),
+        checkingAccountId: z.string().min(1).optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: "Informe um valor de resgate maior que zero." });
+    try {
+      return await ledger.redeemInvestment(user.id, bookId, investmentId, body.data);
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
+  app.post("/api/books/:bookId/investments/:investmentId/reconcile", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, investmentId } = req.params as { bookId: string; investmentId: string };
+    const body = z
+      .object({
+        newCurrentCents: z.number().int().min(0),
+        note: z.string().optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: "Informe o saldo atual do investimento." });
+    try {
+      return await ledger.reconcileInvestment(user.id, bookId, investmentId, body.data);
     } catch (err) {
       return handleLedgerError(reply, err);
     }
@@ -434,6 +493,7 @@ export async function registerApiRoutes(
         isPix: z.boolean().default(false),
         installments: z.number().int().min(1).max(48).default(1),
         recurring: z.boolean().default(false),
+        status: z.enum(["realized", "pending"]).optional(),
       })
       .safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Verifique valor, descrição, data e conta." });
@@ -458,6 +518,7 @@ export async function registerApiRoutes(
         categoryId: z.string().nullable().optional(),
         tags: z.array(z.string()).optional(),
         isPix: z.boolean().optional(),
+        status: z.enum(["realized", "pending"]).optional(),
       })
       .safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Dados inválidos." });
@@ -481,13 +542,35 @@ export async function registerApiRoutes(
     }
   });
 
+  app.patch("/api/books/:bookId/transactions/:txId/status", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, txId } = req.params as { bookId: string; txId: string };
+    const body = z.object({ status: z.enum(["realized", "pending"]) }).safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: "Status inválido (use realized ou pending)." });
+    try {
+      const res = await ledger.setTransactionStatus(user.id, bookId, txId, body.data.status, { kind: "human" });
+      return { transaction: res.transaction };
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
   app.post("/api/books/:bookId/transactions/:txId/refund", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { bookId, txId } = req.params as { bookId: string; txId: string };
+    const body = z
+      .object({
+        amountCents: z.number().int().positive().optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .optional()
+      .safeParse(req.body ?? undefined);
+    if (!body.success) return reply.code(400).send({ error: "Dados de estorno inválidos." });
     try {
-      const transaction = await ledger.toggleRefund(user.id, bookId, txId);
-      return { transaction };
+      const res = await ledger.toggleRefund(user.id, bookId, txId, body.data);
+      return { transaction: res.transaction, refundTransaction: res.refundTransaction };
     } catch (err) {
       return handleLedgerError(reply, err);
     }
@@ -530,6 +613,7 @@ export async function registerApiRoutes(
         amountCents: z.number().int().positive(),
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
         description: z.string().optional(),
+        status: z.enum(["realized", "pending"]).optional(),
       })
       .safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Dados de transferência inválidos." });
@@ -555,15 +639,65 @@ export async function registerApiRoutes(
     }
   });
 
+  app.post("/api/books/:bookId/invoices/:cardId/:cycleKey/pay", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, cardId, cycleKey } = req.params as { bookId: string; cardId: string; cycleKey: string };
+    const body = z
+      .object({
+        sourceAccountId: z.string().min(1).optional(),
+        amountCents: z.number().int().positive().optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: "Dados de pagamento da fatura inválidos." });
+    try {
+      return await ledger.payInvoice(user.id, bookId, { cardId, cycleKey, ...body.data }, { kind: "human" });
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
+  app.post("/api/books/:bookId/invoices/:cardId/:cycleKey/reopen", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, cardId, cycleKey } = req.params as { bookId: string; cardId: string; cycleKey: string };
+    try {
+      const invoice = await ledger.reopenInvoice(user.id, bookId, cardId, cycleKey);
+      return { ok: true, invoice };
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
+  app.delete("/api/books/:bookId/invoices/payments/:paymentId", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, paymentId } = req.params as { bookId: string; paymentId: string };
+    try {
+      const res = await ledger.undoInvoicePayment(user.id, bookId, paymentId);
+      return { ok: true, invoice: res.invoice };
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
   app.patch("/api/books/:bookId/invoices/:cardId/:cycleKey", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { bookId, cardId, cycleKey } = req.params as { bookId: string; cardId: string; cycleKey: string };
-    const body = z.object({ status: z.enum(["open", "paid", "overdue"]) }).safeParse(req.body);
+    const body = z
+      .object({
+        status: z.enum(["open", "paid", "overdue"]),
+        sourceAccountId: z.string().min(1).optional(),
+        amountCents: z.number().int().positive().optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Estado de fatura inválido." });
     try {
-      await ledger.setInvoiceStatus(user.id, bookId, cardId, cycleKey, body.data.status);
-      return { ok: true, cardId, cycleKey, status: body.data.status };
+      const res = await ledger.setInvoiceStatus(user.id, bookId, cardId, cycleKey, body.data.status, body.data);
+      return { ok: true, cardId, cycleKey, status: res.invoice.status, invoice: res.invoice, paymentId: res.paymentId };
     } catch (err) {
       return handleLedgerError(reply, err);
     }
@@ -610,6 +744,25 @@ export async function registerApiRoutes(
     try {
       const reserve = await ledger.updateReserve(user.id, bookId, reserveId, body.data);
       return { reserve };
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
+  app.post("/api/books/:bookId/reserves/:reserveId/reconcile", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, reserveId } = req.params as { bookId: string; reserveId: string };
+    const body = z
+      .object({
+        newBalanceCents: z.number().int().min(0),
+        note: z.string().optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: "Informe o novo saldo da Reserva." });
+    try {
+      return await ledger.reconcileReserve(user.id, bookId, reserveId, body.data);
     } catch (err) {
       return handleLedgerError(reply, err);
     }
