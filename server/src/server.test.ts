@@ -937,6 +937,31 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   assert.equal(mcpPat.json().result.isError, undefined);
   assert.equal(mcpPat.json().result.structuredContent.patrimony.liquidityCents, 480000); // 4000 + (1000 - 200)
 
+  // 9. Recorrência futura no cartão NÃO compromete limite nem infla passivos antes do vencimento
+  const debtBeforeRec = mcpPat.json().result.structuredContent.patrimony.liabilitiesCents as number;
+  await app.inject({
+    method: "POST",
+    url: `/api/books/${bookId}/transactions`,
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: {
+      accountId: cardId,
+      kind: "expense",
+      description: "Assinatura Streaming",
+      amountCents: 5000,
+      date: "2026-12-07",
+      recurring: true,
+    },
+  });
+  const patAfterRec = (
+    await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/patrimony`,
+      headers: { authorization: `Bearer ${jwt}` },
+    })
+  ).json().patrimony;
+  // Apenas a cobrança efetivada de hoje (R$ 50) entra na dívida; os outros 11 meses futuros não!
+  assert.equal(patAfterRec.liabilitiesCents, debtBeforeRec + 5000);
+
   await app.close();
 });
 

@@ -408,25 +408,42 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
     const cardDebtById = new Map<string, number>();
     const accounts: Account[] = rawAccounts.map((acc) => {
       if (acc.type === "card") {
-        let charges = 0;
-        let credits = 0;
+        const closingDay = acc.closingDay ?? 10;
+        // Ciclos marcados como 'paid' no modelo legado (sem transferências invoice_payment)
+        const paidCyclesWithTransfer = new Set<string>();
         let payments = 0;
         for (const tx of allTransactions) {
-          if (tx.kind === "expense" && tx.accountId === acc.id) {
-            if (tx.refunded && !hasLinkedRefund.has(tx.id)) continue;
-            charges += tx.amountCents;
-          } else if (tx.kind === "income" && tx.accountId === acc.id) {
-            credits += tx.amountCents;
-          } else if (
+          if (
             tx.kind === "transfer" &&
             tx.transferSubtype === "invoice_payment" &&
             tx.destinationAccountId === acc.id &&
             tx.status === "realized"
           ) {
             payments += tx.amountCents;
+            if (tx.invoiceCycleKey) paidCyclesWithTransfer.add(tx.invoiceCycleKey);
           }
         }
-        // Dívida total real no cartão (inclui faturas abertas/atrasadas + parcelas futuras - créditos/pagamentos)
+
+        const isLegacyPaidCycle = (txDate: string): boolean => {
+          const ck = computeInvoiceCycleKey(txDate, closingDay);
+          return stateByCardCycle.get(`${acc.id}::${ck}`) === "paid" && !paidCyclesWithTransfer.has(ck);
+        };
+
+        let charges = 0;
+        let credits = 0;
+        for (const tx of allTransactions) {
+          if (tx.accountId !== acc.id) continue;
+          if (isLegacyPaidCycle(tx.date)) continue;
+          if (tx.kind === "expense") {
+            if (tx.refunded && !hasLinkedRefund.has(tx.id)) continue;
+            // Assinaturas/recorrências futuras (pending) NÃO comprometem limite nem viram passivo antes da cobrança
+            if (tx.recurrenceGroupId && tx.status === "pending") continue;
+            charges += tx.amountCents;
+          } else if (tx.kind === "income") {
+            credits += tx.amountCents;
+          }
+        }
+        // Dívida total real no cartão (faturas não pagas + parcelas futuras - créditos/pagamentos)
         const totalDebtCents = charges - credits - payments;
         const limitCents = acc.limitCents ?? 0;
         const availableLimitCents = limitCents - totalDebtCents;
