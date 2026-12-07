@@ -22,6 +22,113 @@ const MCP_TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
+    name: "criar_livro",
+    description: "Cria um novo Livro financeiro (individual ou comercial) com Carteira e categoria Geral (ADR-0005).",
+    inputSchema: {
+      type: "object",
+      required: ["name"],
+      properties: {
+        name: { type: "string" },
+        type: { type: "string", enum: ["individual", "comercial"] },
+        color: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "criar_banco",
+    description: "Cria um Banco dentro de um Livro (ex.: Nubank, Itaú, PicPay, Mercado Pago) (ADR-0005).",
+    inputSchema: {
+      type: "object",
+      required: ["book", "name", "monogram"],
+      properties: {
+        book: { type: "string" },
+        name: { type: "string" },
+        slug: { type: "string", enum: ["nubank", "itau", "picpay", "mp", "custom"] },
+        monogram: { type: "string", description: "Sigla de 1 a 3 letras (ex.: Nu, It, PP, MP)." },
+        color: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "criar_conta",
+    description: "Cria uma Conta corrente, Cartão ou Carteira dentro de um Livro (ADR-0005).",
+    inputSchema: {
+      type: "object",
+      required: ["book", "name", "type"],
+      properties: {
+        book: { type: "string" },
+        name: { type: "string" },
+        type: { type: "string", enum: ["checking", "card", "wallet"] },
+        bankName: { type: "string", description: "Nome do banco ao qual a conta/cartão pertence." },
+        bankId: { type: "string" },
+        balanceBRL: { type: "number", description: "Saldo inicial em reais (para Conta corrente ou Carteira)." },
+        last4: { type: "string", description: "Últimos 4 dígitos do cartão." },
+        limitBRL: { type: "number", description: "Limite do cartão em reais." },
+        closingDay: { type: "number", description: "Dia de fechamento da fatura (1..31)." },
+        dueDay: { type: "number", description: "Dia de vencimento da fatura (1..31)." },
+        agencyInfo: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "criar_categoria",
+    description: "Cria uma Categoria de lançamentos em um Livro.",
+    inputSchema: {
+      type: "object",
+      required: ["book", "name"],
+      properties: {
+        book: { type: "string" },
+        name: { type: "string" },
+        color: { type: "string" },
+        icon: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "criar_etiqueta",
+    description: "Cria uma Etiqueta em um Livro.",
+    inputSchema: {
+      type: "object",
+      required: ["book", "name"],
+      properties: {
+        book: { type: "string" },
+        name: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "criar_reserva",
+    description: "Cria uma Reserva vinculada a uma Conta corrente do Livro (ADR-0005).",
+    inputSchema: {
+      type: "object",
+      required: ["book", "name", "checkingAccountName", "goalBRL"],
+      properties: {
+        book: { type: "string" },
+        name: { type: "string" },
+        checkingAccountName: { type: "string", description: "Nome da Conta corrente vinculada." },
+        goalBRL: { type: "number" },
+        goalDate: { type: "string", description: "YYYY-MM-DD" },
+        cdiAnnualPct: { type: "number" },
+        mode: { type: "string", enum: ["comum", "turbo"] },
+      },
+    },
+  },
+  {
+    name: "movimentar_reserva",
+    description: "Faz Aporte ou Resgate entre a Conta corrente e uma Reserva do Livro (ADR-0005).",
+    inputSchema: {
+      type: "object",
+      required: ["book", "reserveName", "action", "amountBRL"],
+      properties: {
+        book: { type: "string" },
+        reserveName: { type: "string" },
+        action: { type: "string", enum: ["aporte", "resgate"] },
+        amountBRL: { type: "number" },
+        date: { type: "string", description: "YYYY-MM-DD" },
+      },
+    },
+  },
+  {
     name: "resumo_mes",
     description: "Retorna resumo de receitas, despesas, saldo, contas, bancos e lançamentos de um mês. Exige `book` (ID ou nome do livro).",
     inputSchema: {
@@ -49,6 +156,7 @@ const MCP_TOOLS = [
         date: { type: "string", description: "YYYY-MM-DD" },
         isPix: { type: "boolean" },
         categoryName: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
       },
     },
   },
@@ -108,6 +216,58 @@ const MCP_TOOLS = [
   },
 ];
 
+const criarLivroSchema = z.object({
+  name: z.string().min(1, "Informe o nome do livro."),
+  type: z.enum(["individual", "comercial"]).default("individual"),
+  color: z.string().default("#0D6E6B"),
+});
+
+const criarBancoSchema = z.object({
+  name: z.string().min(1, "Informe o nome do banco."),
+  slug: z.enum(["nubank", "itau", "picpay", "mp", "custom"]).default("custom"),
+  monogram: z.string().min(1).max(3),
+  color: z.string().default("#0D6E6B"),
+});
+
+const criarContaSchema = z.object({
+  name: z.string().min(1, "Informe o nome da conta."),
+  type: z.enum(["checking", "card", "wallet"]),
+  bankName: z.string().optional(),
+  bankId: z.string().nullable().optional(),
+  balanceBRL: z.coerce.number().default(0),
+  last4: z.string().max(4).nullable().optional(),
+  limitBRL: z.coerce.number().positive().nullable().optional(),
+  closingDay: z.coerce.number().int().min(1).max(31).nullable().optional(),
+  dueDay: z.coerce.number().int().min(1).max(31).nullable().optional(),
+  agencyInfo: z.string().nullable().optional(),
+});
+
+const criarCategoriaSchema = z.object({
+  name: z.string().min(1, "Informe o nome da categoria."),
+  color: z.string().default("#0D6E6B"),
+  icon: z.string().default("tags"),
+});
+
+const criarEtiquetaSchema = z.object({
+  name: z.string().min(1, "Informe o nome da etiqueta."),
+});
+
+const criarReservaSchema = z.object({
+  name: z.string().min(1, "Informe o nome da Reserva."),
+  checkingAccountName: z.string().min(1, "Informe o nome da Conta corrente."),
+  goalBRL: z.coerce.number().positive("Informe goalBRL maior que zero."),
+  goalDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  cdiAnnualPct: z.coerce.number().positive().default(12.15),
+  mode: z.enum(["comum", "turbo"]).default("comum"),
+});
+
+const movimentarReservaSchema = z.object({
+  reserveName: z.string().min(1, "Informe o nome da Reserva."),
+  action: z.enum(["aporte", "resgate"]),
+  amountBRL: z.coerce.number().positive("Informe amountBRL maior que zero."),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
 const resumoMesSchema = z.object({
   year: z.coerce.number().int().min(2000).max(2100).optional(),
   month: z.coerce.number().int().min(1).max(12).optional(),
@@ -125,6 +285,7 @@ const criarLancamentoSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use formato YYYY-MM-DD em date.").optional(),
   isPix: z.boolean().optional(),
   categoryName: z.string().optional(),
+  tags: z.array(z.string()).optional(),
 });
 
 const alterarLancamentoSchema = z.object({
@@ -175,7 +336,6 @@ export async function registerMcpRoute(
     return { userId: tokenRow.user_id };
   }
 
-  // Streamable HTTP: GET /mcp (SSE opcional se Accept: text/event-stream, senão 405)
   app.get("/mcp", mcpRateLimit, async (req, reply) => {
     const authUser = await authenticateMcp(req, reply);
     if (!authUser) return;
@@ -202,7 +362,6 @@ export async function registerMcpRoute(
     req.raw.on("error", () => clearInterval(keepAlive));
   });
 
-  // Streamable HTTP: DELETE /mcp encerra sessão
   app.delete("/mcp", mcpRateLimit, async (req, reply) => {
     const authUser = await authenticateMcp(req, reply);
     if (!authUser) return;
@@ -213,7 +372,6 @@ export async function registerMcpRoute(
     return reply.code(204).send();
   });
 
-  // Streamable HTTP: POST /mcp (JSON-RPC 2.0)
   app.post("/mcp", mcpRateLimit, async (req, reply) => {
     const authUser = await authenticateMcp(req, reply);
     if (!authUser) return;
@@ -231,7 +389,6 @@ export async function registerMcpRoute(
       });
     }
 
-    // Notificações JSON-RPC (ex.: notifications/initialized, notifications/cancelled) -> 202 Accepted sem corpo
     if (method.startsWith("notifications/") || (rpc.id === undefined && method === "initialized")) {
       return reply.code(202).send();
     }
@@ -279,13 +436,99 @@ export async function registerMcpRoute(
       try {
         if (toolName === "listar_livros") {
           const books = await ledger.listBooks(userId);
-          return ok({ books: books.map(({ id: bid, name, type, color, totalBalanceCents, bankCount }) => ({ id: bid, name, type, color, totalBalanceCents, bankCount })) });
+          return ok({
+            books: books.map(({ id: bid, name, type, color, totalBalanceCents, bankCount }) => ({
+              id: bid,
+              name,
+              type,
+              color,
+              totalBalanceCents,
+              bankCount,
+            })),
+          });
+        }
+
+        if (toolName === "criar_livro") {
+          const parsed = criarLivroSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const book = await ledger.createBook(userId, parsed.data);
+          return ok({ ok: true, book });
         }
 
         // ADR-0005: Toda chamada operacional informa o livro. Sem livro, a chamada falha.
         const book = await ledger.resolveBook(userId, args.book ?? args.bookId);
         if (!book) {
           return fail("Livro obrigatório ausente ou não encontrado. Informe `book` (ID ou nome do livro).");
+        }
+
+        if (toolName === "criar_banco") {
+          const parsed = criarBancoSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const bank = await ledger.createBank(userId, book.id, parsed.data);
+          return ok({ ok: true, bank });
+        }
+
+        if (toolName === "criar_conta") {
+          const parsed = criarContaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          let bankId = parsed.data.bankId ?? null;
+          if (!bankId && parsed.data.bankName) {
+            const bank = await ledger.resolveBankByName(book.id, parsed.data.bankName);
+            bankId = bank.id;
+          }
+          const account = await ledger.createAccount(userId, book.id, {
+            name: parsed.data.name,
+            type: parsed.data.type,
+            bankId,
+            balanceCents: Math.round(parsed.data.balanceBRL * 100),
+            last4: parsed.data.last4 ?? null,
+            limitCents: parsed.data.limitBRL != null ? Math.round(parsed.data.limitBRL * 100) : null,
+            closingDay: parsed.data.closingDay ?? null,
+            dueDay: parsed.data.dueDay ?? null,
+            agencyInfo: parsed.data.agencyInfo ?? null,
+          });
+          return ok({ ok: true, account });
+        }
+
+        if (toolName === "criar_categoria") {
+          const parsed = criarCategoriaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const category = await ledger.createCategory(userId, book.id, parsed.data);
+          return ok({ ok: true, category });
+        }
+
+        if (toolName === "criar_etiqueta") {
+          const parsed = criarEtiquetaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const tag = await ledger.createTag(userId, book.id, parsed.data.name);
+          return ok({ ok: true, tag });
+        }
+
+        if (toolName === "criar_reserva") {
+          const parsed = criarReservaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const checking = await ledger.resolveAccountByName(book.id, parsed.data.checkingAccountName);
+          const reserve = await ledger.createReserve(userId, book.id, {
+            name: parsed.data.name,
+            checkingAccountId: checking.id,
+            goalCents: Math.round(parsed.data.goalBRL * 100),
+            goalDate: parsed.data.goalDate ?? null,
+            cdiAnnualPct: parsed.data.cdiAnnualPct,
+            mode: parsed.data.mode,
+          });
+          return ok({ ok: true, reserve });
+        }
+
+        if (toolName === "movimentar_reserva") {
+          const parsed = movimentarReservaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const reserve = await ledger.resolveReserveByName(book.id, parsed.data.reserveName);
+          const moved = await ledger.moveReserve(userId, book.id, reserve.id, {
+            action: parsed.data.action,
+            amountCents: Math.round(parsed.data.amountBRL * 100),
+            date: parsed.data.date,
+          });
+          return ok({ ok: true, reserve: moved.reserve, transactionId: moved.transactionId });
         }
 
         if (toolName === "resumo_mes") {
@@ -334,6 +577,7 @@ export async function registerMcpRoute(
               amountCents,
               date,
               categoryId,
+              tags: parsed.data.tags ?? [],
               isPix: parsed.data.isPix,
             },
             { kind: "ai", toolName: "criar_lancamento" }

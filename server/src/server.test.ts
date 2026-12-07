@@ -626,3 +626,64 @@ test("Folio API: isolamento cross-tenant em faturas, reservas, bancos e categori
 
   await app.close();
 });
+
+test("MCP ADR-0005: criar livro, banco, conta, cartão, categoria, etiqueta, reserva e aporte 100% via MCP", async () => {
+  const demoPassword = randomBytes(18).toString("base64url");
+  const { app } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    seedDemo: true,
+    demoPassword,
+  });
+
+  const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { email: DEMO_EMAIL, password: demoPassword } });
+  const jwt = login.json().token as string;
+  const minted = await app.inject({
+    method: "POST",
+    url: "/api/mcp/tokens",
+    headers: { authorization: `Bearer ${jwt}` },
+    payload: { label: "Structure Test" },
+  });
+  const mcpToken = minted.json().rawToken as string;
+
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/mcp",
+      headers: { authorization: `Bearer ${mcpToken}` },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+    });
+    assert.equal(res.statusCode, 200);
+    const body = res.json();
+    assert.equal(body.result.isError, undefined, `Erro em ${name}: ${JSON.stringify(body.result)}`);
+    return body.result.structuredContent;
+  };
+
+  await callTool("criar_livro", { name: "Migrado", type: "individual", color: "#0D6E6B" });
+  await callTool("criar_banco", { book: "Migrado", name: "Nubank", slug: "nubank", monogram: "Nu", color: "#6A11B3" });
+  await callTool("criar_conta", { book: "Migrado", name: "Nubank · Conta corrente", type: "checking", bankName: "Nubank", balanceBRL: 1000 });
+  await callTool("criar_conta", { book: "Migrado", name: "Nubank · Cartão", type: "card", bankName: "Nubank", closingDay: 25, dueDay: 5 });
+  await callTool("criar_categoria", { book: "Migrado", name: "Lazer", color: "#6A11B3", icon: "sparkles" });
+  await callTool("criar_etiqueta", { book: "Migrado", name: "fixa" });
+  await callTool("criar_reserva", { book: "Migrado", name: "Reserva Nubank", checkingAccountName: "Nubank · Conta corrente", goalBRL: 5000, mode: "turbo" });
+  const moved = await callTool("movimentar_reserva", { book: "Migrado", reserveName: "Reserva Nubank", action: "aporte", amountBRL: 740.76, date: "2026-08-01" });
+  assert.equal(moved.reserve.balanceCents, 74076);
+
+  const tx = await callTool("criar_lancamento", {
+    book: "Migrado",
+    accountName: "Nubank · Cartão",
+    kind: "expense",
+    description: "Açaí",
+    amountBRL: 54.85,
+    date: "2026-11-19",
+    categoryName: "Lazer",
+    tags: ["fixa"],
+  });
+  assert.ok(tx.transactionId);
+
+  const resumo = await callTool("resumo_mes", { book: "Migrado", year: 2026, month: 11 });
+  assert.equal(resumo.expenseCents, 5485);
+  assert.equal(resumo.reserves[0].balanceCents, 74076);
+
+  await app.close();
+});

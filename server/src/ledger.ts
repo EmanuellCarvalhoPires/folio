@@ -701,11 +701,62 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
 
     async resolveCategoryByName(bookId: string, categoryName?: string): Promise<string | null> {
       if (!categoryName || !categoryName.trim()) return null;
+      const exact = await db.get<{ id: string }>(
+        "SELECT id FROM categories WHERE book_id = $1 AND lower(name) = lower($2) LIMIT 1",
+        [bookId, categoryName.trim()]
+      );
+      if (exact) return exact.id;
       const row = await db.get<{ id: string }>(
         "SELECT id FROM categories WHERE book_id = $1 AND lower(name) LIKE lower($2) LIMIT 1",
         [bookId, `%${categoryName.trim()}%`]
       );
       return row?.id ?? null;
+    },
+
+    async resolveBankByName(bookId: string, bankName: string): Promise<Bank> {
+      const needle = bankName.trim();
+      if (!needle) throw new LedgerError("Informe o nome do banco.", 400);
+      const exact = await db.query<Record<string, unknown>>(
+        "SELECT * FROM banks WHERE book_id = $1 AND lower(name) = lower($2)",
+        [bookId, needle]
+      );
+      if (exact.length === 1) return mapBank(exact[0]);
+      const partial = await db.query<Record<string, unknown>>(
+        "SELECT * FROM banks WHERE book_id = $1 AND lower(name) LIKE lower($2) ORDER BY name ASC",
+        [bookId, `%${needle}%`]
+      );
+      if (partial.length === 0) throw new LedgerError(`Banco '${needle}' não encontrado neste livro.`, 404);
+      if (partial.length > 1) {
+        const candidates = partial.map((r) => String(r.name));
+        throw new LedgerError(`Nome de banco ambíguo ('${needle}'): ${candidates.join(", ")}.`, 400, {
+          ambiguous: true,
+          candidates,
+        });
+      }
+      return mapBank(partial[0]);
+    },
+
+    async resolveReserveByName(bookId: string, reserveName: string): Promise<Reserve> {
+      const needle = reserveName.trim();
+      if (!needle) throw new LedgerError("Informe o nome da Reserva.", 400);
+      const exact = await db.query<Record<string, unknown>>(
+        "SELECT * FROM reserves WHERE book_id = $1 AND lower(name) = lower($2)",
+        [bookId, needle]
+      );
+      if (exact.length === 1) return mapReserve(exact[0]);
+      const partial = await db.query<Record<string, unknown>>(
+        "SELECT * FROM reserves WHERE book_id = $1 AND lower(name) LIKE lower($2) ORDER BY name ASC",
+        [bookId, `%${needle}%`]
+      );
+      if (partial.length === 0) throw new LedgerError(`Reserva '${needle}' não encontrada neste livro.`, 404);
+      if (partial.length > 1) {
+        const candidates = partial.map((r) => String(r.name));
+        throw new LedgerError(`Nome de Reserva ambíguo ('${needle}'): ${candidates.join(", ")}.`, 400, {
+          ambiguous: true,
+          candidates,
+        });
+      }
+      return mapReserve(partial[0]);
     },
 
     async createTransaction(
