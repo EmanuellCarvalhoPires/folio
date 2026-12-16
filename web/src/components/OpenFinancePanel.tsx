@@ -227,7 +227,7 @@ export function OpenFinancePanel() {
   const handleSyncNow = async (opts?: { itemId?: string; mappingId?: string }) => {
     setSyncingAll(true);
     try {
-      const res = await api.syncOpenFinance({ ...opts, triggerRefresh: false });
+      const res = await api.syncOpenFinance({ ...opts, triggerRefresh: true });
       await loadStatus();
       await refreshBooks();
       await refresh();

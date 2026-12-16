@@ -1,19 +1,30 @@
 import crypto from "node:crypto";
-import {
-  computeInvoiceCycleKey,
-  type AccountType,
-  type OpenFinanceConfigStatus,
-  type OpenFinanceItem,
-  type OpenFinanceMapping,
-  type OpenFinanceRemoteAccount,
-  type OpenFinanceStatusResponse,
-  type OpenFinanceSyncResult,
-  type PluggyAccountType,
+import type {
+  AccountType,
+  OpenFinanceConfigStatus,
+  OpenFinanceItem,
+  OpenFinanceMapping,
+  OpenFinanceRemoteAccount,
+  OpenFinanceStatusResponse,
+  OpenFinanceSyncResult,
+  PluggyAccountType,
 } from "@folio/shared";
 import type { DbClient } from "./db.js";
 import type { ServerConfig } from "./config.js";
 import { newId, sha256, type AiEventBus } from "./auth.js";
-import type { Ledger } from "./ledger.js";
+import {
+  addDaysIso,
+  systemClock,
+  type ClockPort,
+  type LedgerOpenFinanceSeam,
+  type OpenFinanceAccountSnapshot,
+  type OpenFinanceBillInput,
+  type OpenFinanceItemPositionsSnapshot,
+  type OpenFinancePositionInput,
+  type OpenFinanceTransactionInput,
+} from "./open-finance-rules.js";
+
+export type { ClockPort, LedgerOpenFinanceSeam } from "./open-finance-rules.js";
 
 export class PluggyError extends Error {
   readonly statusCode: number;
@@ -62,7 +73,9 @@ export interface PluggyTransactionPayload {
   accountId?: string;
   description: string;
   descriptionRaw?: string | null;
+  currencyCode?: string | null;
   amount: number;
+  amountInAccountCurrency?: number | null;
   date: string;
   type: "DEBIT" | "CREDIT" | string;
   status?: "POSTED" | "PENDING" | string;
@@ -75,6 +88,7 @@ export interface PluggyTransactionPayload {
     installmentNumber?: number | null;
     totalInstallments?: number | null;
     billId?: string | null;
+    billForecastDate?: string | null;
     cardNumber?: string | null;
   } | null;
 }
@@ -89,6 +103,33 @@ export interface PluggyWebhookPayload {
   error?: { code?: string; message?: string };
 }
 
+export interface PluggyBillPayload {
+  id: string;
+  dueDate: string;
+  totalAmount: number;
+  minimumPaymentAmount?: number | null;
+}
+
+export interface PluggyInvestmentPayload {
+  id: string;
+  itemId?: string;
+  name: string;
+  code?: string | null;
+  type: string;
+  subtype?: string | null;
+  balance: number;
+  amount?: number | null;
+  amountOriginal?: number | null;
+  status?: string | null;
+  rate?: number | null;
+  rateType?: string | null;
+  fixedAnnualRate?: number | null;
+  issuer?: string | null;
+  issueDate?: string | null;
+  purchaseDate?: string | null;
+  gracePeriodDate?: string | null;
+}
+
 export interface PluggyHttpClient {
   authenticate(clientId: string, clientSecret: string): Promise<{ apiKey: string }>;
   createConnectToken(
@@ -98,6 +139,8 @@ export interface PluggyHttpClient {
   getItem(apiKey: string, itemId: string): Promise<PluggyItemPayload>;
   triggerItemUpdate(apiKey: string, itemId: string): Promise<PluggyItemPayload>;
   listAccounts(apiKey: string, itemId: string): Promise<PluggyAccountPayload[]>;
+  listBills?(apiKey: string, accountId: string): Promise<PluggyBillPayload[]>;
+  listInvestments?(apiKey: string, itemId: string): Promise<PluggyInvestmentPayload[]>;
   listTransactions(
     apiKey: string,
     accountId: string,
@@ -216,6 +259,24 @@ export function createPluggyFetchClient(baseUrl = PLUGGY_API_BASE): PluggyHttpCl
       return Array.isArray(data.results) ? data.results : [];
     },
 
+    async listBills(apiKey: string, accountId: string): Promise<PluggyBillPayload[]> {
+      const res = await fetch(`${root}/bills?accountId=${encodeURIComponent(accountId)}`, {
+        method: "GET",
+        headers: { Accept: "application/json", "X-API-KEY": apiKey },
+      });
+      const data = await parsePluggyResponse<{ results?: PluggyBillPayload[] }>(res, "listar faturas");
+      return Array.isArray(data.results) ? data.results : [];
+    },
+
+    async listInvestments(apiKey: string, itemId: string): Promise<PluggyInvestmentPayload[]> {
+      const res = await fetch(`${root}/investments?itemId=${encodeURIComponent(itemId)}`, {
+        method: "GET",
+        headers: { Accept: "application/json", "X-API-KEY": apiKey },
+      });
+      const data = await parsePluggyResponse<{ results?: PluggyInvestmentPayload[] }>(res, "listar investimentos");
+      return Array.isArray(data.results) ? data.results : [];
+    },
+
     async listTransactions(
       apiKey: string,
       accountId: string,
@@ -304,6 +365,7 @@ export function createPluggyFetchClient(baseUrl = PLUGGY_API_BASE): PluggyHttpCl
 }
 
 // === CRIPTOGRAFIA AES-256-GCM PARA SEGREDOS EM REPOUSO ===
+
 function deriveEncryptionKey(jwtSecret: string): Buffer {
   return crypto.createHash("sha256").update(`folio-open-finance-v1:${jwtSecret}`).digest();
 }
@@ -366,6 +428,8 @@ export function verifyPluggyWebhookSignature(
   const expected = crypto.createHmac("sha256", secret).update(`${timestampRaw}.${rawBody}`).digest("hex");
   return timingSafeEqualsStr(v1.toLowerCase(), expected.toLowerCase());
 }
+
+// === TRADUÇÃO PURA DE PAYLOADS PLUGGY → SEAM DO LEDGER ===
 
 function isPluggyAllowedWebhookUrl(url: string | null | undefined): boolean {
   if (!url || !url.startsWith("https://")) return false;
@@ -432,9 +496,58 @@ function detectIsPix(tx: PluggyTransactionPayload): boolean {
   return /\bpix\b/i.test(`${tx.description || ""} ${tx.descriptionRaw || ""}`);
 }
 
-function addDaysIso(baseDate: Date, deltaDays: number): string {
-  const d = new Date(baseDate.getTime() + deltaDays * 86_400_000);
-  return d.toISOString().slice(0, 10);
+function translatePluggyBill(bill: PluggyBillPayload): OpenFinanceBillInput {
+  return {
+    externalBillId: bill.id,
+    dueDate: String(bill.dueDate || "").slice(0, 10),
+    totalCents: toCents(bill.totalAmount),
+    minimumPaymentCents: bill.minimumPaymentAmount != null ? toCents(bill.minimumPaymentAmount) : null,
+  };
+}
+
+function translatePluggyTransaction(ptx: PluggyTransactionPayload, fallbackDateIso: string): OpenFinanceTransactionInput {
+  const effectiveAmount =
+    ptx.amountInAccountCurrency != null && Number.isFinite(ptx.amountInAccountCurrency)
+      ? ptx.amountInAccountCurrency
+      : ptx.amount;
+  return {
+    externalId: `pluggy:${ptx.id}`,
+    date: String(ptx.date || fallbackDateIso).slice(0, 10),
+    description: (ptx.description || ptx.descriptionRaw || "Lançamento Open Finance").trim(),
+    amountCents: toCents(Math.abs(effectiveAmount)),
+    direction: String(ptx.type || "").toUpperCase() === "CREDIT" ? "credit" : "debit",
+    status: String(ptx.status || "POSTED").toUpperCase() === "PENDING" ? "pending" : "posted",
+    isPix: detectIsPix(ptx),
+    isCardBillPayment: isCreditCardBillPayment(ptx),
+    cardMeta: ptx.creditCardMetadata
+      ? {
+          billId: ptx.creditCardMetadata.billId ?? null,
+          billForecastMonth: ptx.creditCardMetadata.billForecastDate ?? null,
+          installmentNumber: ptx.creditCardMetadata.installmentNumber ?? null,
+          installmentTotal: ptx.creditCardMetadata.totalInstallments ?? null,
+        }
+      : null,
+  };
+}
+
+function translatePluggyPosition(inv: PluggyInvestmentPayload): OpenFinancePositionInput {
+  const grossValue = inv.amount != null && Number.isFinite(inv.amount) ? inv.amount : inv.balance;
+  return {
+    externalPositionId: inv.id,
+    name: inv.name,
+    code: inv.code ?? null,
+    type: inv.type,
+    subtype: inv.subtype ?? null,
+    issuer: inv.issuer ?? null,
+    status: String(inv.status || ""),
+    grossCents: toCents(grossValue),
+    appliedCents: toCents(inv.amountOriginal ?? grossValue),
+    rate: inv.rate ?? null,
+    rateType: inv.rateType ?? null,
+    fixedAnnualRate: inv.fixedAnnualRate ?? null,
+    issueDate: inv.issueDate ?? null,
+    gracePeriodDate: inv.gracePeriodDate ?? null,
+  };
 }
 
 function mapItemRow(r: Record<string, unknown>): OpenFinanceItem {
@@ -450,7 +563,10 @@ function mapItemRow(r: Record<string, unknown>): OpenFinanceItem {
   };
 }
 
-function mapMappingRow(r: Record<string, unknown>): OpenFinanceMapping {
+function mapMappingRow(
+  r: Record<string, unknown>,
+  target?: { bookName: string; accountName: string; accountType: AccountType }
+): OpenFinanceMapping {
   return {
     id: String(r.id),
     pluggyItemId: String(r.pluggy_item_id),
@@ -458,10 +574,10 @@ function mapMappingRow(r: Record<string, unknown>): OpenFinanceMapping {
     pluggyAccountName: String(r.pluggy_account_name),
     pluggyAccountType: String(r.pluggy_account_type) === "CREDIT" ? "CREDIT" : "BANK",
     bookId: String(r.book_id),
-    bookName: r.book_name ? String(r.book_name) : undefined,
+    bookName: target?.bookName,
     folioAccountId: String(r.folio_account_id),
-    folioAccountName: r.folio_account_name ? String(r.folio_account_name) : undefined,
-    folioAccountType: r.folio_account_type ? (String(r.folio_account_type) as AccountType) : undefined,
+    folioAccountName: target?.accountName,
+    folioAccountType: target?.accountType,
     lastSyncedAt: r.last_synced_at ? String(r.last_synced_at) : null,
     lastBalanceCents: r.last_balance_cents != null ? Number(r.last_balance_cents) : null,
     createdAt: String(r.created_at),
@@ -470,13 +586,15 @@ function mapMappingRow(r: Record<string, unknown>): OpenFinanceMapping {
 
 export function createPluggyService(deps: {
   db: DbClient;
-  ledger: Ledger;
+  ledger: LedgerOpenFinanceSeam;
   config: ServerConfig;
-  eventBus: AiEventBus;
+  eventBus?: AiEventBus;
   client?: PluggyHttpClient;
+  clock?: ClockPort;
 }) {
-  const { db, ledger, config, eventBus } = deps;
+  const { db, ledger, config } = deps;
   const client = deps.client ?? createPluggyFetchClient();
+  const clock = deps.clock ?? systemClock;
 
   // Cache em memória da API key do Pluggy (válida 2h; renovamos após 1h50)
   const apiKeyCache = new Map<string, { apiKey: string; expiresAt: number }>();
@@ -533,8 +651,9 @@ export function createPluggyService(deps: {
   }
 
   async function getApiKey(userId: string, forceRefresh = false): Promise<string> {
+    const nowMs = clock.now().getTime();
     const cached = apiKeyCache.get(userId);
-    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    if (!forceRefresh && cached && cached.expiresAt > nowMs) {
       return cached.apiKey;
     }
     const creds = await resolveCredentials(userId);
@@ -545,7 +664,7 @@ export function createPluggyService(deps: {
       );
     }
     const { apiKey } = await client.authenticate(creds.clientId, creds.clientSecret);
-    apiKeyCache.set(userId, { apiKey, expiresAt: Date.now() + 110 * 60 * 1000 });
+    apiKeyCache.set(userId, { apiKey, expiresAt: nowMs + 110 * 60 * 1000 });
     return apiKey;
   }
 
@@ -611,15 +730,18 @@ export function createPluggyService(deps: {
 
   async function listMappings(userId: string): Promise<OpenFinanceMapping[]> {
     const rows = await db.query<Record<string, unknown>>(
-      `SELECT m.*, b.name AS book_name, a.name AS folio_account_name, a.type AS folio_account_type
-       FROM open_finance_mappings m
-       LEFT JOIN books b ON b.id = m.book_id
-       LEFT JOIN accounts a ON a.id = m.folio_account_id
-       WHERE m.user_id = $1
-       ORDER BY m.created_at ASC`,
+      "SELECT * FROM open_finance_mappings WHERE user_id = $1 ORDER BY created_at ASC",
       [userId]
     );
-    return rows.map(mapMappingRow);
+    if (rows.length === 0) return [];
+    const targets = await ledger.inspectOpenFinanceTargets(
+      userId,
+      rows.map((r) => ({ bookId: String(r.book_id), accountId: String(r.folio_account_id) }))
+    );
+    const targetByKey = new Map(targets.map((t) => [`${t.bookId}::${t.accountId}`, t]));
+    return rows.map((r) =>
+      mapMappingRow(r, targetByKey.get(`${String(r.book_id)}::${String(r.folio_account_id)}`))
+    );
   }
 
   async function saveConfig(
@@ -672,7 +794,7 @@ export function createPluggyService(deps: {
           ? Number(existing.auto_sync_enabled ?? 1)
           : 1;
 
-    const now = new Date().toISOString();
+    const now = clock.now().toISOString();
     if (existing) {
       await db.run(
         `UPDATE open_finance_config
@@ -701,7 +823,7 @@ export function createPluggyService(deps: {
     const connectorImageUrl = remote.connector?.imageUrl ?? null;
     const status = remote.status || "UPDATED";
     const lastError = remote.error?.message ?? null;
-    const now = new Date().toISOString();
+    const now = clock.now().toISOString();
 
     if (existing) {
       if (String(existing.user_id) !== userId) {
@@ -736,10 +858,14 @@ export function createPluggyService(deps: {
   async function syncMappingsBatch(
     userId: string,
     mappings: OpenFinanceMapping[],
-    opts?: { fromDays?: number }
+    opts?: { fromDays?: number; revokedExternalIds?: readonly string[] }
   ): Promise<OpenFinanceSyncResult> {
-    const syncedAt = new Date().toISOString();
-    if (mappings.length === 0) {
+    const nowDate = clock.now();
+    const syncedAt = nowDate.toISOString();
+    const todayIso = syncedAt.slice(0, 10);
+    const revokedExternalIds = opts?.revokedExternalIds ?? [];
+
+    if (mappings.length === 0 && revokedExternalIds.length === 0) {
       return {
         ok: true,
         syncedAccounts: 0,
@@ -752,18 +878,16 @@ export function createPluggyService(deps: {
     }
 
     const fromDays = Math.min(Math.max(opts?.fromDays ?? 90, 1), 365);
-    const nowDate = new Date();
     const fromIso = addDaysIso(nowDate, -fromDays);
-    const toIso = addDaysIso(nowDate, 60);
+    const toIso = addDaysIso(nowDate, 365);
 
-    let syncedAccounts = 0;
-    let importedCount = 0;
-    let updatedCount = 0;
-    let skippedCount = 0;
-    const errors: string[] = [];
-    const touchedBooks = new Set<string>();
+    const protocolErrors: string[] = [];
+    const accountSnapshots: OpenFinanceAccountSnapshot[] = [];
+    const itemPositions: OpenFinanceItemPositionsSnapshot[] = [];
+    const syncedMappingMeta = new Map<string, { mappingId: string; remoteBalanceCents: number }>();
+    const succeededItemIds: string[] = [];
 
-    // Agrupa mapeamentos por pluggyItemId para reutilizar listAccounts
+    // Agrupa mapeamentos por pluggyItemId para reutilizar getItem/listAccounts/listInvestments
     const byItem = new Map<string, OpenFinanceMapping[]>();
     for (const m of mappings) {
       const list = byItem.get(m.pluggyItemId) ?? [];
@@ -780,7 +904,7 @@ export function createPluggyService(deps: {
         remoteAccounts = rawAccounts.map((a) => normalizePluggyAccount(a, pluggyItemId));
       } catch (err) {
         const msg = `Item ${pluggyItemId}: ${(err as Error).message}`;
-        errors.push(msg);
+        protocolErrors.push(msg);
         await db.run("UPDATE open_finance_items SET last_error = $1 WHERE pluggy_item_id = $2 AND user_id = $3", [
           msg,
           pluggyItemId,
@@ -794,26 +918,25 @@ export function createPluggyService(deps: {
       for (const mapping of itemMappings) {
         const remoteAcc = remoteById.get(mapping.pluggyAccountId);
         if (!remoteAcc) {
-          errors.push(`Conta Pluggy "${mapping.pluggyAccountName}" (${mapping.pluggyAccountId}) não retornada pelo banco.`);
+          protocolErrors.push(
+            `Conta Pluggy "${mapping.pluggyAccountName}" (${mapping.pluggyAccountId}) não retornada pelo banco.`
+          );
           continue;
         }
 
-        // Verifica que conta Folio ainda existe e pertence ao usuário
-        const folioAccRow = await db.get<Record<string, unknown>>(
-          `SELECT a.* FROM accounts a
-           INNER JOIN books b ON b.id = a.book_id
-           WHERE a.id = $1 AND a.book_id = $2 AND b.user_id = $3`,
-          [mapping.folioAccountId, mapping.bookId, userId]
-        );
-        if (!folioAccRow) {
-          errors.push(`Conta Folio vinculada a "${mapping.pluggyAccountName}" não foi encontrada.`);
-          continue;
+        // 1. Faturas oficiais (/bills) para Cartão: undefined quando indisponível ou erro (não poda existentes)
+        let bills: OpenFinanceBillInput[] | undefined = undefined;
+        const isCard = mapping.folioAccountType === "card" || mapping.pluggyAccountType === "CREDIT";
+        if (isCard && client.listBills) {
+          try {
+            const rawBills = await withApiKey(userId, (key) => client.listBills!(key, mapping.pluggyAccountId));
+            bills = rawBills.map(translatePluggyBill);
+          } catch {
+            bills = undefined;
+          }
         }
 
-        const folioAccType = String(folioAccRow.type) as AccountType;
-        const closingDay = folioAccRow.closing_day != null ? Number(folioAccRow.closing_day) : remoteAcc.closingDay ?? 10;
-
-        // Paginação via cursor na API Pluggy v2 (GET /v2/transactions)
+        // 2. Paginação por cursor na API Pluggy v2 (GET /v2/transactions)
         const allPluggyTxs: PluggyTransactionPayload[] = [];
         try {
           let nextCursor: string | null = null;
@@ -831,161 +954,91 @@ export function createPluggyService(deps: {
             nextCursor = resp.next;
           }
         } catch (err) {
-          errors.push(`Conta "${mapping.pluggyAccountName}": ${(err as Error).message}`);
+          protocolErrors.push(`Conta "${mapping.pluggyAccountName}": ${(err as Error).message}`);
           continue;
         }
 
-        // Gravação idempotente no banco (source = 'open_finance', external_id = 'pluggy:<id>')
-        await db.withTransaction(async (tx) => {
-          for (const ptx of allPluggyTxs) {
-            const amountCents = toCents(Math.abs(ptx.amount));
-            if (amountCents <= 0) {
-              skippedCount += 1;
-              continue;
-            }
-            const externalId = `pluggy:${ptx.id}`;
-            const dateIso = String(ptx.date || syncedAt).slice(0, 10);
-            const description = (ptx.description || ptx.descriptionRaw || "Lançamento Open Finance").trim();
-            const status = String(ptx.status || "POSTED").toUpperCase() === "PENDING" ? "pending" : "realized";
-            const isPix = detectIsPix(ptx) ? 1 : 0;
-            const instNum = ptx.creditCardMetadata?.installmentNumber ?? null;
-            const instTot = ptx.creditCardMetadata?.totalInstallments ?? null;
-
-            const isCredit = String(ptx.type || "").toUpperCase() === "CREDIT";
-            let kind: "income" | "expense" | "transfer" = isCredit ? "income" : "expense";
-            let transferSubtype: string | null = null;
-            let destinationAccountId: string | null = null;
-            let invoiceCycleKey: string | null = null;
-            let refundOfTxId: string | null = null;
-
-            if (folioAccType === "card") {
-              if (!isCredit) {
-                kind = "expense";
-              } else if (isCreditCardBillPayment(ptx)) {
-                // Pagamento de fatura no cartão: abate a dívida do cartão sem inflar Receitas nem debitar CC em dobro
-                kind = "transfer";
-                transferSubtype = "invoice_payment";
-                destinationAccountId = mapping.folioAccountId;
-                invoiceCycleKey = computeInvoiceCycleKey(dateIso, closingDay);
-              } else {
-                // Crédito/estorno no cartão: reduz despesa e fatura sem inflar Receitas
-                kind = "income";
-                refundOfTxId = "open_finance_credit";
+        accountSnapshots.push({
+          bookId: mapping.bookId,
+          accountId: mapping.folioAccountId,
+          externalAccountId: mapping.pluggyAccountId,
+          externalAccountName: mapping.pluggyAccountName,
+          reportedBalanceCents: remoteAcc.balanceCents,
+          cardMeta: isCard
+            ? {
+                limitCents: remoteAcc.creditLimitCents,
+                closingDay: remoteAcc.closingDay,
+                dueDay: remoteAcc.dueDay,
+                last4: remoteAcc.number,
               }
-            }
-
-            const existing = await tx.get<Record<string, unknown>>(
-              "SELECT id, source, user_corrected, status, amount_cents, description, date FROM transactions WHERE book_id = $1 AND external_id = $2",
-              [mapping.bookId, externalId]
-            );
-
-            if (existing) {
-              // Nunca sobrescreve lançamento manual/IA ou corrigido pela pessoa (ADR-0005 + ADR-0007)
-              if (String(existing.source) !== "open_finance" || Number(existing.user_corrected) === 1) {
-                skippedCount += 1;
-                continue;
-              }
-              const changed =
-                String(existing.status) !== status ||
-                Number(existing.amount_cents) !== amountCents ||
-                String(existing.description) !== description ||
-                String(existing.date) !== dateIso;
-              if (changed) {
-                await tx.run(
-                  `UPDATE transactions
-                   SET status = $1, status_manual = 1, amount_cents = $2, description = $3, date = $4, is_pix = $5,
-                       installment_number = $6, installment_total = $7
-                   WHERE id = $8`,
-                  [status, amountCents, description, dateIso, isPix, instNum, instTot, String(existing.id)]
-                );
-                updatedCount += 1;
-              } else {
-                skippedCount += 1;
-              }
-              continue;
-            }
-
-            const txId = newId("tx");
-            await tx.run(
-              `INSERT INTO transactions (
-                 id, book_id, account_id, destination_account_id, refund_of_tx_id, invoice_cycle_key,
-                 kind, transfer_subtype, status, status_manual, description, amount_cents, date,
-                 tags_json, is_pix, installment_number, installment_total,
-                 ai_created, user_corrected, source, external_id, created_at
-               ) VALUES (
-                 $1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$12,$13,$14,$15,$16,0,0,'open_finance',$17,$18
-               )`,
-              [
-                txId,
-                mapping.bookId,
-                mapping.folioAccountId,
-                destinationAccountId,
-                refundOfTxId,
-                invoiceCycleKey,
-                kind,
-                transferSubtype,
-                status,
-                description,
-                amountCents,
-                dateIso,
-                JSON.stringify(["open-finance"]),
-                isPix,
-                instNum,
-                instTot,
-                externalId,
-                syncedAt,
-              ]
-            );
-            importedCount += 1;
-          }
+            : null,
+          bills,
+          transactions: allPluggyTxs.map((ptx) => translatePluggyTransaction(ptx, todayIso)),
         });
 
-        // Reconcilia saldo real reportado pelo banco (ADR-0007) via seam único do ledger
-        await ledger.reconcileOpenFinanceAccount(mapping.bookId, mapping.folioAccountId, {
-          realBalanceCents: folioAccType === "checking" ? remoteAcc.balanceCents : undefined,
-          limitCents: folioAccType === "card" ? remoteAcc.creditLimitCents : undefined,
-          closingDay: folioAccType === "card" ? remoteAcc.closingDay : undefined,
-          dueDay: folioAccType === "card" ? remoteAcc.dueDay : undefined,
+        syncedMappingMeta.set(`${mapping.bookId}::${mapping.folioAccountId}`, {
+          mappingId: mapping.id,
+          remoteBalanceCents: remoteAcc.balanceCents,
         });
-
-        await db.run(
-          "UPDATE open_finance_mappings SET last_synced_at = $1, last_balance_cents = $2 WHERE id = $3",
-          [syncedAt, remoteAcc.balanceCents, mapping.id]
-        );
-        syncedAccounts += 1;
-        touchedBooks.add(mapping.bookId);
       }
 
+      // 3. Posições (/investments) do Item: omitido se indisponível ou erro (não poda Reservas/Investimentos existentes)
+      if (client.listInvestments && itemMappings.length > 0) {
+        try {
+          const rawInvestments = await withApiKey(userId, (key) => client.listInvestments!(key, pluggyItemId));
+          itemPositions.push({
+            externalItemId: pluggyItemId,
+            mappedAccounts: itemMappings.map((m) => ({ bookId: m.bookId, accountId: m.folioAccountId })),
+            positions: rawInvestments.map(translatePluggyPosition),
+          });
+        } catch {
+          /* conector não expõe /investments; omite snapshot para não podar posições existentes */
+        }
+      }
+
+      succeededItemIds.push(pluggyItemId);
+    }
+
+    // Único cruzamento de escrita na Seam do Ledger (transação atômica por Livro + SSE pós-COMMIT)
+    const applied = await ledger.applyOpenFinanceSync({
+      userId,
+      syncedAt,
+      accounts: accountSnapshots,
+      itemPositions,
+      revokedExternalIds,
+    });
+
+    // Atualiza somente tabelas de protocolo (open_finance_mappings, open_finance_items, open_finance_config)
+    for (const outcome of applied.accountOutcomes) {
+      if (outcome.status !== "synced") continue;
+      const meta = syncedMappingMeta.get(`${outcome.bookId}::${outcome.accountId}`);
+      if (!meta) continue;
+      await db.run(
+        "UPDATE open_finance_mappings SET last_synced_at = $1, last_balance_cents = $2 WHERE id = $3",
+        [syncedAt, meta.remoteBalanceCents, meta.mappingId]
+      );
+    }
+
+    for (const pluggyItemId of succeededItemIds) {
       await db.run(
         "UPDATE open_finance_items SET last_synced_at = $1, last_error = NULL WHERE pluggy_item_id = $2 AND user_id = $3",
         [syncedAt, pluggyItemId, userId]
       );
     }
 
+    const allErrors = [...protocolErrors, ...applied.errors];
     await db.run(
       "UPDATE open_finance_config SET last_sync_at = $1, last_error = $2 WHERE user_id = $3",
-      [syncedAt, errors.length > 0 ? errors[0] : null, userId]
+      [syncedAt, allErrors.length > 0 ? allErrors[0] : null, userId]
     );
 
-    if (importedCount > 0 || updatedCount > 0 || syncedAccounts > 0) {
-      for (const bookId of touchedBooks) {
-        eventBus.emit({
-          type: "open_finance_synced",
-          userId,
-          bookId,
-          summary: `Open Finance sincronizado: ${importedCount} novo(s), ${updatedCount} atualizado(s).`,
-          at: syncedAt,
-        });
-      }
-    }
-
     return {
-      ok: errors.length === 0,
-      syncedAccounts,
-      importedCount,
-      updatedCount,
-      skippedCount,
-      errors,
+      ok: allErrors.length === 0,
+      syncedAccounts: applied.syncedAccounts,
+      importedCount: applied.importedCount,
+      updatedCount: applied.updatedCount,
+      skippedCount: applied.skippedCount,
+      errors: allErrors,
       syncedAt,
     };
   }
@@ -1003,7 +1056,7 @@ export function createPluggyService(deps: {
     saveConfig,
 
     async createProvisionToken(userId: string): Promise<{ provisionToken: string; expiresAt: string }> {
-      const now = new Date();
+      const now = clock.now();
       const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
       const raw = `fl_ofp_${crypto.randomBytes(24).toString("hex")}`;
       await db.run("DELETE FROM open_finance_provision_tokens WHERE expires_at < $1", [now.toISOString()]);
@@ -1032,7 +1085,7 @@ export function createPluggyService(deps: {
       // Queima o token imediatamente (uso único)
       await db.run("DELETE FROM open_finance_provision_tokens WHERE id = $1", [row.id]);
 
-      if (row.expires_at < new Date().toISOString()) {
+      if (row.expires_at < clock.now().toISOString()) {
         throw new PluggyError("Token de provisionamento expirado. Gere um novo.", 401);
       }
 
@@ -1059,7 +1112,7 @@ export function createPluggyService(deps: {
         throw new PluggyError("Open Finance ainda não configurado.", 400);
       }
       await getApiKey(userId, true);
-      const authenticatedAt = new Date().toISOString();
+      const authenticatedAt = clock.now().toISOString();
       await db.run("UPDATE open_finance_config SET last_error = NULL WHERE user_id = $1", [userId]);
       return { ok: true, clientId: creds.clientId, authenticatedAt };
     },
@@ -1104,13 +1157,15 @@ export function createPluggyService(deps: {
       }
       const targetUrl = (webhookUrlOverride?.trim() || creds.webhookUrl || defaultWebhookUrl() || "").trim();
       if (!targetUrl || !targetUrl.startsWith("https://")) {
-        throw new PluggyError("Informe uma URL pública HTTPS válida para o webhook (ex.: https://seu-dominio/api/open-finance/webhook).", 400);
+        throw new PluggyError(
+          "Informe uma URL pública HTTPS válida para o webhook (ex.: https://seu-dominio/api/open-finance/webhook).",
+          400
+        );
       }
 
       const generatedSecret = `fl_wh_${crypto.randomBytes(24).toString("hex")}`;
 
       const webhookId = await withApiKey(userId, async (key) => {
-        // Remove webhook anterior para a mesma URL se existir
         try {
           const existingList = await client.listWebhooks(key);
           for (const wh of existingList) {
@@ -1130,7 +1185,7 @@ export function createPluggyService(deps: {
         return created.id;
       });
 
-      const now = new Date().toISOString();
+      const now = clock.now().toISOString();
       const existingRow = await db.get<{ user_id: string }>(
         "SELECT user_id FROM open_finance_config WHERE user_id = $1",
         [userId]
@@ -1217,23 +1272,20 @@ export function createPluggyService(deps: {
         throw new PluggyError("Vincule o Item do Pluggy antes de mapear suas contas.", 404);
       }
 
-      const folioAcc = await db.get<{ id: string; type: string; name: string }>(
-        `SELECT a.id, a.type, a.name FROM accounts a
-         INNER JOIN books b ON b.id = a.book_id
-         WHERE a.id = $1 AND a.book_id = $2 AND b.user_id = $3`,
-        [input.folioAccountId, input.bookId, userId]
-      );
+      const [folioAcc] = await ledger.inspectOpenFinanceTargets(userId, [
+        { bookId: input.bookId, accountId: input.folioAccountId },
+      ]);
       if (!folioAcc) {
         throw new PluggyError("Conta de destino não encontrada no Livro selecionado.", 404);
       }
 
-      if (input.pluggyAccountType === "BANK" && folioAcc.type !== "checking") {
+      if (input.pluggyAccountType === "BANK" && folioAcc.accountType !== "checking") {
         throw new PluggyError(
           "Contas bancárias do Open Finance só podem ser vinculadas a uma Conta corrente no Folio.",
           400
         );
       }
-      if (input.pluggyAccountType === "CREDIT" && folioAcc.type !== "card") {
+      if (input.pluggyAccountType === "CREDIT" && folioAcc.accountType !== "card") {
         throw new PluggyError(
           "Cartões de crédito do Open Finance só podem ser vinculados a um Cartão no Folio.",
           400
@@ -1246,12 +1298,12 @@ export function createPluggyService(deps: {
       );
       if (otherUsingFolioAcc) {
         throw new PluggyError(
-          `A conta "${folioAcc.name}" já está mapeada para outra conta do Open Finance (regra 1-para-1 da ADR-0007).`,
+          `A conta "${folioAcc.accountName}" já está mapeada para outra conta do Open Finance (regra 1-para-1 da ADR-0007).`,
           409
         );
       }
 
-      const now = new Date().toISOString();
+      const now = clock.now().toISOString();
       const existing = await db.get<{ id: string }>(
         "SELECT id FROM open_finance_mappings WHERE pluggy_account_id = $1 AND user_id = $2",
         [input.pluggyAccountId, userId]
@@ -1314,11 +1366,31 @@ export function createPluggyService(deps: {
 
       if (opts?.triggerRefresh) {
         const uniqueItems = Array.from(new Set(targetMappings.map((m) => m.pluggyItemId)));
+        const triggeredItems: string[] = [];
         for (const itemId of uniqueItems) {
           try {
             await withApiKey(userId, (key) => client.triggerItemUpdate(key, itemId));
+            triggeredItems.push(itemId);
           } catch {
             /* continua com os dados já disponíveis no Pluggy */
+          }
+        }
+        // Aguarda brevemente (até ~15s) o Pluggy finalizar o status UPDATING antes de puxar os Lançamentos novos
+        if (triggeredItems.length > 0) {
+          const deadline = clock.now().getTime() + 15_000;
+          const pending = new Set(triggeredItems);
+          while (pending.size > 0 && clock.now().getTime() < deadline) {
+            await clock.sleep(2500);
+            for (const itemId of Array.from(pending)) {
+              try {
+                const statusItem = await withApiKey(userId, (key) => client.getItem(key, itemId));
+                if (String(statusItem.status || "").toUpperCase() !== "UPDATING") {
+                  pending.delete(itemId);
+                }
+              } catch {
+                pending.delete(itemId);
+              }
+            }
           }
         }
       }
@@ -1340,7 +1412,7 @@ export function createPluggyService(deps: {
       const event = String(payload.event || "").trim();
       const itemId = payload.itemId ? String(payload.itemId).trim() : "";
 
-      // Descobre qual usuário é dono do item/evento
+      // Descobre qual usuário é dono do item/evento (sem SQL nas tabelas do Ledger)
       let targetUserId: string | null = null;
       if (itemId) {
         const itemRow = await db.get<{ user_id: string }>(
@@ -1350,8 +1422,16 @@ export function createPluggyService(deps: {
         if (itemRow) targetUserId = itemRow.user_id;
       }
       if (!targetUserId && payload.clientUserId) {
-        const userRow = await db.get<{ id: string }>("SELECT id FROM users WHERE id = $1", [payload.clientUserId]);
-        if (userRow) targetUserId = userRow.id;
+        const cfgRow = await db.get<{ user_id: string }>(
+          "SELECT user_id FROM open_finance_config WHERE user_id = $1",
+          [payload.clientUserId]
+        );
+        if (cfgRow) {
+          targetUserId = cfgRow.user_id;
+        } else {
+          const targets = await ledger.inspectOpenFinanceTargets(payload.clientUserId);
+          if (targets.length > 0) targetUserId = payload.clientUserId;
+        }
       }
       if (!targetUserId) {
         const cfgRows = await db.query<{ user_id: string }>("SELECT user_id FROM open_finance_config LIMIT 2");
@@ -1376,7 +1456,9 @@ export function createPluggyService(deps: {
         : headers["x-folio-webhook-token"];
 
       const validToken = Boolean(tokenHeader && timingSafeEqualsStr(tokenHeader, expectedSecret));
-      const validHmac = Boolean(sigHeader && verifyPluggyWebhookSignature(rawBody, sigHeader, expectedSecret));
+      const validHmac = Boolean(
+        sigHeader && verifyPluggyWebhookSignature(rawBody, sigHeader, expectedSecret, clock.now().getTime())
+      );
 
       if (!validToken && !validHmac) {
         throw new PluggyError("Assinatura do webhook Pluggy inválida.", 401);
@@ -1403,25 +1485,19 @@ export function createPluggyService(deps: {
       }
 
       if (event === "transactions/deleted" && Array.isArray(payload.transactionIds) && payload.transactionIds.length > 0) {
-        const externalIds = payload.transactionIds.map((tid) => `pluggy:${tid}`);
-        const affectedBooks = new Set<string>();
-        for (const extId of externalIds) {
-          const txRow = await db.get<{ id: string; book_id: string }>(
-            "SELECT id, book_id FROM transactions WHERE external_id = $1 AND source = 'open_finance'",
-            [extId]
-          );
-          if (txRow) {
-            await db.run("DELETE FROM transactions WHERE id = $1 AND source = 'open_finance'", [txRow.id]);
-            affectedBooks.add(txRow.book_id);
-          }
-        }
+        const revokedExternalIds = payload.transactionIds.map((tid) => `pluggy:${tid}`);
         if (itemId) {
           const itemMappings = (await listMappings(targetUserId)).filter((m) => m.pluggyItemId === itemId);
-          if (itemMappings.length > 0) {
-            await syncMappingsBatch(targetUserId, itemMappings);
-          }
+          const res = await syncMappingsBatch(targetUserId, itemMappings, { revokedExternalIds });
+          return { ok: true, event, handled: res.syncedAccounts > 0 || revokedExternalIds.length > 0, syncedAccounts: res.syncedAccounts };
         }
-        return { ok: true, event, handled: affectedBooks.size > 0 };
+        const applied = await ledger.applyOpenFinanceSync({
+          userId: targetUserId,
+          syncedAt: clock.now().toISOString(),
+          accounts: [],
+          revokedExternalIds,
+        });
+        return { ok: true, event, handled: applied.deletedCount > 0 };
       }
 
       if (event === "item/error" && itemId) {
@@ -1444,7 +1520,7 @@ export function createPluggyService(deps: {
       const rows = await db.query<{ user_id: string; last_sync_at: string | null }>(
         "SELECT user_id, last_sync_at FROM open_finance_config WHERE auto_sync_enabled = 1"
       );
-      const cutoffMs = Date.now() - 23 * 60 * 60 * 1000;
+      const cutoffMs = clock.now().getTime() - 23 * 60 * 60 * 1000;
       let usersSynced = 0;
       let totalImported = 0;
 

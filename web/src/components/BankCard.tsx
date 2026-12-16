@@ -82,6 +82,7 @@ export interface BankCardProps {
   last4: string;
   valueLabel: string;
   valueCents: number;
+  usedLimitCents?: number;
   limitCents?: number;
   closingDay?: number | null;
   dueDay?: number | null;
@@ -100,6 +101,7 @@ export function BankCard({
   last4,
   valueLabel,
   valueCents,
+  usedLimitCents,
   limitCents = 0,
   closingDay,
   dueDay,
@@ -111,8 +113,9 @@ export function BankCard({
   onOpenInvoice,
 }: BankCardProps) {
   const st = BANK_STYLES[bankSlug] || BANK_STYLES.custom;
-  const pct = limitCents > 0 ? Math.min(100, Math.round((valueCents / limitCents) * 100)) : 50;
-  const available = Math.max(0, limitCents - valueCents);
+  const effectiveUsed = usedLimitCents !== undefined ? Math.max(0, usedLimitCents) : Math.max(0, valueCents);
+  const pct = limitCents > 0 ? Math.min(100, Math.round((effectiveUsed / limitCents) * 100)) : 50;
+  const available = Math.max(0, limitCents - effectiveUsed);
   const bestDay = closingDay ? (closingDay >= 28 ? 1 : closingDay + 1) : null;
 
   return (

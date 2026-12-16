@@ -904,7 +904,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
     headers: { authorization: `Bearer ${mcpToken}` },
     payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
   });
-  assert.equal(listTools.json().result.tools.length, 18);
+  assert.equal(listTools.json().result.tools.length, 22);
 
   const mcpPay = await app.inject({
     method: "POST",
@@ -935,10 +935,10 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
     },
   });
   assert.equal(mcpPat.json().result.isError, undefined);
-  assert.equal(mcpPat.json().result.structuredContent.patrimony.liquidityCents, 480000); // 4000 + (1000 - 200)
+  assert.equal(mcpPat.json().result.structuredContent.patrimony.liquidityBRL, 4800); // 4000 + (1000 - 200)
 
   // 9. Recorrência futura no cartão NÃO compromete limite nem infla passivos antes do vencimento
-  const debtBeforeRec = mcpPat.json().result.structuredContent.patrimony.liabilitiesCents as number;
+  const debtBeforeRec = Math.round((mcpPat.json().result.structuredContent.patrimony.liabilitiesBRL as number) * 100);
   await app.inject({
     method: "POST",
     url: `/api/books/${bookId}/transactions`,
@@ -1020,8 +1020,51 @@ test("MCP ADR-0005: criar livro, banco, conta, cartão, categoria, etiqueta, res
   assert.ok(tx.transactionId);
 
   const resumo = await callTool("resumo_mes", { book: "Migrado", year: 2026, month: 11 });
-  assert.equal(resumo.expenseCents, 5485);
-  assert.equal(resumo.reserves[0].balanceCents, 74076);
+  assert.equal(resumo.mode, "competence");
+  assert.equal(resumo.totalExpensesProjectedBRL, 54.85);
+  assert.equal(resumo.reserves[0].balanceBRL, 740.76);
+  assert.equal(resumo.transactions, undefined, "includeTransactions deve ser false por padrão");
+
+  // 10. invoiceCycleKey automático em criar_lancamento + listar_faturas por paymentMonth + projecao_fluxo_caixa + recorrências dinâmicas
+  const faturasDez = await callTool("listar_faturas", { book: "Migrado", paymentMonth: "2026-12" });
+  assert.equal(faturasDez.filterBy, "paymentMonth");
+  assert.equal(faturasDez.invoices[0].paymentMonth, "2026-12");
+  assert.equal(faturasDez.invoices[0].competenceMonth, "2026-11");
+  assert.equal(faturasDez.invoices[0].projectedTotalBRL, 54.85);
+  assert.equal(faturasDez.invoices[0].transactions, undefined);
+
+  const recSal = await callTool("criar_recorrencia", {
+    book: "Migrado",
+    accountName: "Nubank · Conta corrente",
+    kind: "income",
+    description: "Salário Mensal",
+    amountBRL: 3000,
+    dayOfMonth: 5,
+    startDate: "2027-01-05",
+  });
+  assert.ok(recSal.ruleId);
+
+  const recAssin = await callTool("criar_recorrencia", {
+    book: "Migrado",
+    accountName: "Nubank · Cartão",
+    kind: "expense",
+    description: "Assinatura IA",
+    amountBRL: 150,
+    dayOfMonth: 10,
+    startDate: "2027-01-10",
+  });
+  assert.ok(recAssin.ruleId);
+
+  const proj = await callTool("projecao_fluxo_caixa", { book: "Migrado", startMonth: "2027-01", months: 8 });
+  assert.equal(proj.mode, "cash_flow");
+  assert.equal(proj.months.length, 8);
+  // Todos os 8 meses (incluindo o 6º, 7º e 8º) têm a receita de R$ 3.000 projetada dinamicamente!
+  for (const m of proj.months) {
+    assert.equal(m.incomeBRL, 3000, `Esperava R$ 3000 de receita em ${m.month}`);
+  }
+  // A partir de 2027-02 (pagamento do ciclo 2027-01 que fecha dia 25 e vence dia 5/02), a fatura de R$ 150 aparece em caixa
+  assert.equal(proj.months[1].invoicesProjectedBRL, 150);
+  assert.equal(proj.months[7].invoicesProjectedBRL, 150);
 
   await app.close();
 });

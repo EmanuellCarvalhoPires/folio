@@ -125,6 +125,7 @@ export function ContasBancosScreen() {
                   last4={`•••• ${card.last4 || "0000"}`}
                   valueLabel="Fatura atual"
                   valueCents={inv?.totalCents ?? 0}
+                  usedLimitCents={card.totalDebtCents ?? inv?.totalCardDebtCents ?? inv?.totalCents ?? 0}
                   limitCents={card.limitCents ?? 0}
                   closingDay={card.closingDay}
                   dueDay={card.dueDay}

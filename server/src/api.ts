@@ -1,17 +1,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import type { DbClient } from "./db.js";
 import type { ServerConfig } from "./config.js";
 import {
-  generateMcpToken,
-  generateRecoveryKey,
-  hashPassword,
-  newId,
-  verifyPassword,
-  verifyRecoveryKey,
+  AuthError,
   type AiEvent,
   type AiEventBus,
-  type AuthService,
+  type AuthenticatedUser,
+  type IdentityModule,
 } from "./auth.js";
 import { LedgerError, type Ledger } from "./ledger.js";
 import { PluggyError, type PluggyService } from "./pluggy.js";
@@ -20,7 +15,7 @@ function handleLedgerError(reply: FastifyReply, err: unknown) {
   if (err instanceof LedgerError) {
     return reply.code(err.statusCode).send({ error: err.message, ...(err.extra ?? {}) });
   }
-  if (err instanceof PluggyError) {
+  if (err instanceof PluggyError || err instanceof AuthError) {
     return reply.code(err.statusCode).send({ error: err.message });
   }
   throw err;
@@ -35,15 +30,14 @@ function resolveAllowedOrigin(origin: string | undefined, corsOrigins: string[] 
 export async function registerApiRoutes(
   app: FastifyInstance,
   deps: {
-    db: DbClient;
     ledger: Ledger;
     pluggy: PluggyService;
-    auth: AuthService;
+    identity: IdentityModule;
     config: ServerConfig;
     eventBus: AiEventBus;
   }
 ): Promise<void> {
-  const { db, ledger, pluggy, auth, config, eventBus } = deps;
+  const { ledger, pluggy, identity, config, eventBus } = deps;
 
   const authRateLimit = config.rateLimitEnabled
     ? { config: { rateLimit: { max: config.rateLimitMaxAuth, timeWindow: "1 minute" } } }
@@ -52,20 +46,12 @@ export async function registerApiRoutes(
   async function requireUser(
     req: FastifyRequest,
     reply: FastifyReply
-  ): Promise<{ id: string; name: string; email: string; theme: string } | null> {
+  ): Promise<AuthenticatedUser | null> {
     const authHeader = req.headers.authorization || "";
     const raw = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    const payload = auth.verifySessionToken(raw);
-    if (!payload) {
-      reply.code(401).send({ error: "Sessão expirada ou ausente. Entre novamente." });
-      return null;
-    }
-    const user = await db.get<{ id: string; name: string; email: string; theme: string }>(
-      "SELECT id, name, email, theme FROM users WHERE id = $1",
-      [payload.sub]
-    );
+    const user = await identity.authenticateSession(raw);
     if (!user) {
-      reply.code(401).send({ error: "Usuário não encontrado." });
+      reply.code(401).send({ error: "Sessão expirada ou ausente. Entre novamente." });
       return null;
     }
     return user;
@@ -81,18 +67,11 @@ export async function registerApiRoutes(
   app.post("/api/auth/login", authRateLimit, async (req, reply) => {
     const body = z.object({ email: z.string().email(), password: z.string().min(4) }).safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Informe e-mail e senha válidos." });
-    const row = await db.get<Record<string, unknown>>(
-      "SELECT * FROM users WHERE lower(email) = lower($1)",
-      [body.data.email]
-    );
-    if (!row || !verifyPassword(body.data.password, String(row.password_hash))) {
-      return reply.code(401).send({ error: "E-mail ou senha incorretos." });
+    try {
+      return await identity.login(body.data.email, body.data.password);
+    } catch (err) {
+      return handleLedgerError(reply, err);
     }
-    const token = auth.signSessionToken(String(row.id), String(row.email));
-    return {
-      token,
-      user: { id: String(row.id), name: String(row.name), email: String(row.email), theme: String(row.theme) },
-    };
   });
 
   app.post("/api/auth/register", authRateLimit, async (req, reply) => {
@@ -103,22 +82,12 @@ export async function registerApiRoutes(
       .object({ name: z.string().min(2), email: z.string().email(), password: z.string().min(6) })
       .safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Preencha nome, e-mail e senha (mín. 6 caracteres)." });
-    const exists = await db.get("SELECT id FROM users WHERE lower(email) = lower($1)", [body.data.email]);
-    if (exists) return reply.code(409).send({ error: "Já existe uma conta com este e-mail." });
-    const id = newId("usr");
-    const now = new Date().toISOString();
-    const recovery = generateRecoveryKey();
-    const email = body.data.email.toLowerCase();
-    await db.run(
-      "INSERT INTO users (id, name, email, password_hash, recovery_key_hash, theme, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-      [id, body.data.name, email, hashPassword(body.data.password), recovery.hash, "light", now]
-    );
-    const token = auth.signSessionToken(id, email);
-    return reply.code(201).send({
-      token,
-      user: { id, name: body.data.name, email, theme: "light" },
-      recoveryKey: recovery.raw,
-    });
+    try {
+      const registered = await identity.register(body.data);
+      return reply.code(201).send(registered);
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
   });
 
   // Redefinição de senha real via chave aleatória de recuperação (sem stub)
@@ -133,32 +102,23 @@ export async function registerApiRoutes(
     if (!body.success) {
       return reply.code(400).send({ error: "Informe e-mail, chave de recuperação e nova senha (mín. 6 caracteres)." });
     }
-    const row = await db.get<Record<string, unknown>>(
-      "SELECT id, email, recovery_key_hash FROM users WHERE lower(email) = lower($1)",
-      [body.data.email]
-    );
-    if (!row || !verifyRecoveryKey(body.data.recoveryKey, row.recovery_key_hash as string | null)) {
-      return reply.code(401).send({ error: "E-mail ou chave de recuperação inválidos." });
+    try {
+      const { newRecoveryKey } = await identity.resetPasswordWithKey(body.data);
+      return {
+        ok: true,
+        message: "Senha redefinida com sucesso. Guarde a nova chave de recuperação exibida.",
+        newRecoveryKey,
+      };
+    } catch (err) {
+      return handleLedgerError(reply, err);
     }
-    const nextRecovery = generateRecoveryKey();
-    await db.run("UPDATE users SET password_hash = $1, recovery_key_hash = $2 WHERE id = $3", [
-      hashPassword(body.data.newPassword),
-      nextRecovery.hash,
-      String(row.id),
-    ]);
-    return {
-      ok: true,
-      message: "Senha redefinida com sucesso. Guarde a nova chave de recuperação exibida.",
-      newRecoveryKey: nextRecovery.raw,
-    };
   });
 
   app.post("/api/auth/recovery-key/rotate", authRateLimit, async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const nextRecovery = generateRecoveryKey();
-    await db.run("UPDATE users SET recovery_key_hash = $1 WHERE id = $2", [nextRecovery.hash, user.id]);
-    return { ok: true, recoveryKey: nextRecovery.raw };
+    const { recoveryKey } = await identity.rotateRecoveryKey(user.id);
+    return { ok: true, recoveryKey };
   });
 
   app.get("/api/auth/me", async (req, reply) => {
@@ -178,13 +138,12 @@ export async function registerApiRoutes(
       })
       .safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "Dados inválidos." });
-    if (body.data.theme) await db.run("UPDATE users SET theme = $1 WHERE id = $2", [body.data.theme, user.id]);
-    if (body.data.name) await db.run("UPDATE users SET name = $1 WHERE id = $2", [body.data.name, user.id]);
-    if (body.data.newPassword) {
-      await db.run("UPDATE users SET password_hash = $1 WHERE id = $2", [hashPassword(body.data.newPassword), user.id]);
+    try {
+      const updated = await identity.updatePreferences(user.id, body.data);
+      return { user: updated };
+    } catch (err) {
+      return handleLedgerError(reply, err);
     }
-    const updated = await db.get("SELECT id, name, email, theme FROM users WHERE id = $1", [user.id]);
-    return { user: updated };
   });
 
   // === SSE (Windows IA live highlight — proxy-safe) ===
@@ -553,6 +512,20 @@ export async function registerApiRoutes(
     }
   });
 
+  app.patch("/api/books/:bookId/transactions/:txId/internal-transfer", async (req, reply) => {
+    const user = await requireUser(req, reply);
+    if (!user) return;
+    const { bookId, txId } = req.params as { bookId: string; txId: string };
+    const body = z.object({ override: z.enum(["internal", "same_bank", "normal"]).nullable() }).safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: "Classificação inválida (use internal, same_bank, normal ou null)." });
+    try {
+      const res = await ledger.setTransactionInternalTransfer(user.id, bookId, txId, body.data.override);
+      return { transaction: res.transaction };
+    } catch (err) {
+      return handleLedgerError(reply, err);
+    }
+  });
+
   app.patch("/api/books/:bookId/transactions/:txId/status", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
@@ -580,8 +553,14 @@ export async function registerApiRoutes(
       .safeParse(req.body ?? undefined);
     if (!body.success) return reply.code(400).send({ error: "Dados de estorno inválidos." });
     try {
-      const res = await ledger.toggleRefund(user.id, bookId, txId, body.data);
-      return { transaction: res.transaction, refundTransaction: res.refundTransaction };
+      const res = await ledger.refundTransaction(
+        user.id,
+        bookId,
+        txId,
+        { ...(body.data ?? {}), toggleIfAlreadyRefunded: true },
+        { kind: "human" }
+      );
+      return { transaction: res.original, refundTransaction: res.refundTransaction };
     } catch (err) {
       return handleLedgerError(reply, err);
     }
@@ -887,20 +866,8 @@ export async function registerApiRoutes(
   app.get("/api/mcp/tokens", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
-    const rows = await db.query<Record<string, unknown>>(
-      "SELECT id, label, prefix, last4, created_at, last_used_at FROM mcp_tokens WHERE user_id = $1 ORDER BY created_at DESC",
-      [user.id]
-    );
-    return {
-      tokens: rows.map((r) => ({
-        id: String(r.id),
-        label: String(r.label),
-        prefix: String(r.prefix),
-        last4: String(r.last4),
-        createdAt: String(r.created_at),
-        lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
-      })),
-    };
+    const tokens = await identity.listMcpTokens(user.id);
+    return { tokens };
   });
 
   app.post("/api/mcp/tokens", async (req, reply) => {
@@ -908,24 +875,15 @@ export async function registerApiRoutes(
     if (!user) return;
     const body = z.object({ label: z.string().min(1).default("Grok Bot") }).safeParse(req.body);
     const label = body.success ? body.data.label : "Grok Bot";
-    const generated = generateMcpToken();
-    const id = newId("tok");
-    const now = new Date().toISOString();
-    await db.run(
-      "INSERT INTO mcp_tokens (id, user_id, label, token_hash, prefix, last4, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-      [id, user.id, label, generated.hash, generated.prefix, generated.last4, now]
-    );
-    return reply.code(201).send({
-      token: { id, label, prefix: generated.prefix, last4: generated.last4, createdAt: now, lastUsedAt: null },
-      rawToken: generated.raw,
-    });
+    const created = await identity.createMcpToken(user.id, label);
+    return reply.code(201).send(created);
   });
 
   app.delete("/api/mcp/tokens/:tokenId", async (req, reply) => {
     const user = await requireUser(req, reply);
     if (!user) return;
     const { tokenId } = req.params as { tokenId: string };
-    await db.run("DELETE FROM mcp_tokens WHERE id = $1 AND user_id = $2", [tokenId, user.id]);
+    await identity.deleteMcpToken(user.id, tokenId);
     return { ok: true };
   });
 

@@ -6,14 +6,16 @@ Monorepo cloud-ready do **Folio** (finanças pessoais, vários livros isolados, 
 
 - **Design aprovado no Pencil:** `C:\Users\Trabalho\Documents\Cofre\Projetos\Folio\Design\folio-v3.pen` (página `2026-12-05 - Folio v3` e `Design System`).
 - **Design System local:** `web/src/styles/tokens.css` (espelho exato do `Design System/project/tokens.css` aprovado).
-- **Vocabulário obrigatório (`GLOSSARY.md`):** Livro, Comercial, Banco, Conta corrente, Carteira, Cartão, Lançamento, Categoria, Etiqueta, Parcelamento, Parcela, Recorrência, Fatura, Estorno, **Reserva** (nunca *Caixinha*), Aporte, Resgate, Pix.
+- **Vocabulário obrigatório (`GLOSSARY.md`):** Livro, Comercial, Banco, Conta corrente, Carteira, Cartão, Lançamento, Lançamento neutro, Categoria, Etiqueta, Parcelamento, Parcela, Recorrência, Fatura, Fatura projetada, Estorno, **Reserva** (nunca *Caixinha*), Aporte, Resgate, Pix, Transferência interna, Minhas Finanças, Visão Consolidada, Regime de competência, Regime de caixa.
 - **Regras de negócio críticas:**
   1. Conta corrente pode ficar negativa (Pix sai mesmo sem saldo); Carteira e Reserva nunca ficam negativas.
-  2. Aporte e Resgate são transferências manuais entre Conta corrente e Reserva (não são receita nem despesa).
-  3. Fatura agrupa gastos pelo **ciclo de fechamento** do cartão (gasto no dia do fechamento entra na fatura que fecha nesse dia). Botão da fatura só muda o estado (`Paga`, `Em aberto`, `Atrasada`).
+  2. Aporte e Resgate são transferências neutras entre Conta corrente e Reserva (não são receita nem despesa).
+  3. Fatura agrupa gastos pelo **ciclo de fechamento** (`cycleKey`), distingue mês de consumo (`competenceMonth`, ponto médio `[periodStart, periodEnd]`) de mês de pagamento (`paymentMonth`, vencimento oficial) e separa valor oficial Open Finance (`officialTotalCents`) de previstos manuais/IA (`manualForecastCents`). Pagar fatura cria uma transferência neutra da conta pagadora para o cartão, abatendo a dívida e recompondo o limite (`ADR-0002`/`0008`).
   4. Estorno marca o lançamento inteiro, mantém na lista, tira do total da fatura e trava alterações da IA.
-  5. Toda chamada MCP (`/mcp`, Bearer Token) exige `bookId` (ou `book`). Alterar/apagar lançamento já corrigido pelo usuário ou apagar estrutura retorna `requiresConfirmationInChat: true` para confirmação no chat do Grok (sem janela de confirmação dentro do app).
-  6. Windows exibe animação `200ms ease-out` na linha alterada pela IA via SSE (`/api/events`); Android é enxuto (layout Simple Finances) e apenas atualiza os números.
+  5. **Open Finance (Pluggy) e Neutros (`ADR-0007`/`0009`/`0010`):** lançamentos vindos do Open Finance têm valor, data, descrição e conta imutáveis (`403`), permitindo apenas reclassificação de transferência interna/neutro (`PATCH /api/books/:bookId/transactions/:txId/internal-transfer`) e encerramento de recorrência projetada (`open_finance_suppressed_recurrences`). Transferências `same_bank` e anulações `offset` são neutras em tudo; `cross_bank` é neutra em **Minhas Finanças** e visível no banco individual.
+  6. **Recorrências dinâmicas (`recurring_rules`, migration `010`) e competência:** regras mensais sem data fim expandem no servidor e se reconciliam automaticamente quando o Open Finance importa o lançamento real (`±1 dia`, `±R$ 0,10`). Receitas de salário entre os dias 1–10 recebem `competenceOffsetMonths = -1` automático.
+  7. **MCP (`/mcp`, Bearer Token, `ADR-0001`/`0005`/`0011`):** toda chamada operacional exige `book` (ID ou nome). Retornos monetários de consulta e projeção vêm **em reais (`*BRL`)** com payloads compactos (`includeTransactions: false` por padrão). `resumo_mes` usa **Competência**; `listar_faturas` e `projecao_fluxo_caixa` usam **Caixa (`paymentMonth`)**; recorrências dinâmicas são geridas por `listar_recorrencias`, `criar_recorrencia` e `apagar_recorrencia`. Alterar/apagar lançamento já corrigido pelo usuário ou apagar estrutura retorna `requiresConfirmationInChat: true`.
+  8. Windows exibe animação `200ms ease-out` na linha alterada pela IA via SSE (`/api/events`); Android é enxuto (layout Simple Finances) e apenas atualiza os números.
 
 ## Comandos
 

@@ -343,6 +343,93 @@ async function runMigrations(db: DbClient): Promise<void> {
         await tx.run("CREATE INDEX IF NOT EXISTS idx_of_mappings_folio_acc ON open_finance_mappings(folio_account_id)");
       },
     },
+    {
+      version: 6,
+      name: "006_open_finance_bills",
+      up: async (tx) => {
+        await tx.run(`CREATE TABLE IF NOT EXISTS open_finance_bills (
+          id TEXT PRIMARY KEY,
+          book_id TEXT NOT NULL,
+          card_id TEXT NOT NULL,
+          pluggy_bill_id TEXT UNIQUE NOT NULL,
+          cycle_key TEXT NOT NULL,
+          due_date TEXT NOT NULL,
+          total_cents INTEGER NOT NULL,
+          minimum_payment_cents INTEGER,
+          updated_at TEXT NOT NULL
+        )`);
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_of_bills_book_card ON open_finance_bills(book_id, card_id, cycle_key)");
+      },
+    },
+    {
+      version: 7,
+      name: "007_open_finance_reserves_investments",
+      up: async (tx) => {
+        if (!(await hasColumn(tx, "reserves", "source"))) {
+          await tx.run("ALTER TABLE reserves ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'");
+        }
+        if (!(await hasColumn(tx, "reserves", "external_id"))) {
+          await tx.run("ALTER TABLE reserves ADD COLUMN external_id TEXT");
+        }
+        if (!(await hasColumn(tx, "investments", "source"))) {
+          await tx.run("ALTER TABLE investments ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'");
+        }
+        if (!(await hasColumn(tx, "investments", "external_id"))) {
+          await tx.run("ALTER TABLE investments ADD COLUMN external_id TEXT");
+        }
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_reserves_book_ext ON reserves(book_id, external_id)");
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_investments_book_ext ON investments(book_id, external_id)");
+      },
+    },
+    {
+      version: 8,
+      name: "008_internal_transfer_override",
+      up: async (tx) => {
+        if (!(await hasColumn(tx, "transactions", "internal_transfer_override"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN internal_transfer_override TEXT");
+        }
+      },
+    },
+    {
+      version: 9,
+      name: "009_suppressed_recurrences",
+      up: async (tx) => {
+        await tx.run(`CREATE TABLE IF NOT EXISTS open_finance_suppressed_recurrences (
+          book_id TEXT NOT NULL,
+          recurrence_group_id TEXT NOT NULL,
+          suppressed_at TEXT NOT NULL,
+          PRIMARY KEY (book_id, recurrence_group_id)
+        )`);
+      },
+    },
+    {
+      version: 10,
+      name: "010_competence_offset_and_recurring_rules",
+      up: async (tx) => {
+        if (!(await hasColumn(tx, "transactions", "competence_offset_months"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN competence_offset_months INTEGER");
+        }
+        await tx.run(`CREATE TABLE IF NOT EXISTS recurring_rules (
+          id TEXT PRIMARY KEY,
+          book_id TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          description TEXT NOT NULL,
+          amount_cents INTEGER NOT NULL,
+          day_of_month INTEGER NOT NULL,
+          start_date TEXT NOT NULL,
+          end_date TEXT,
+          category_id TEXT,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          is_pix INTEGER NOT NULL DEFAULT 0,
+          competence_offset_months INTEGER NOT NULL DEFAULT 0,
+          active INTEGER NOT NULL DEFAULT 1,
+          source TEXT NOT NULL DEFAULT 'manual',
+          created_at TEXT NOT NULL
+        )`);
+        await tx.run("CREATE INDEX IF NOT EXISTS idx_recurring_rules_book ON recurring_rules(book_id, active)");
+      },
+    },
   ];
 
   for (const m of migrations) {

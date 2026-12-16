@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   ArrowUpRight,
+  Ban,
   Check,
   ChevronDown,
   Filter,
@@ -24,13 +25,31 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { formatBRL, type BankSlug, type Transaction } from "@folio/shared";
+import {
+  formatBRL,
+  isTransactionNeutralizedInView,
+  type BankSlug,
+  type Transaction,
+} from "@folio/shared";
 import { api } from "../api/client";
 import { useApp } from "../context/AppContext";
 import { BANK_STYLES } from "../components/BankCard";
-import { DonutChart } from "../components/DonutChart";
+import { DonutChart, type DonutSlice } from "../components/DonutChart";
 import { EmptyState, ErrorCard, MonthSkeleton } from "../components/States";
 import { YearMonthBar } from "../components/YearMonthBar";
+import {
+  buildMonthTableView,
+  computeNextInternalTransferOverride,
+  formatShortDate,
+  getBankFilterKey,
+  getModeLabel,
+  isInternalTransferTx,
+  isOpenFinanceTx,
+  nextSortLevels,
+  type FilterGroup,
+  type SortCol,
+  type SortLevel,
+} from "../domain/monthView";
 
 const MONTH_FULL = [
   "Janeiro",
@@ -46,23 +65,6 @@ const MONTH_FULL = [
   "Novembro",
   "Dezembro",
 ];
-
-type SortCol = "date" | "description" | "bank" | "mode" | "amount";
-type SortDir = "asc" | "desc";
-
-interface SortLevel {
-  col: SortCol;
-  dir: SortDir;
-}
-
-type FilterGroup = "origem" | "modalidade" | "banco" | "categoria";
-
-interface FilterOption {
-  id: string;
-  label: string;
-  group: FilterGroup;
-  groupLabel: string;
-}
 
 const COL_LABELS: Record<SortCol, string> = {
   date: "Data",
@@ -80,37 +82,6 @@ const BANK_CHIP_STYLE: Record<BankSlug | "wallet", { bg: string; text: string }>
   custom: { bg: "var(--folio-accent-soft)", text: "var(--folio-accent-text)" },
   wallet: { bg: "var(--bank-wallet-soft)", text: "var(--bank-wallet)" },
 };
-
-function isOpenFinanceTx(tx: Transaction): boolean {
-  return (
-    tx.source === "open_finance" ||
-    tx.tags.some((t) => t.toLowerCase() === "open-finance" || t.toLowerCase() === "open_finance")
-  );
-}
-
-function formatShortDate(iso: string): string {
-  const parts = iso.split("-");
-  if (parts.length === 3) return `${parts[2]}/${parts[1]}`;
-  return iso;
-}
-
-function getModeLabel(tx: Transaction): string {
-  if (tx.isPix) return "Pix";
-  if (tx.installmentNumber && tx.installmentTotal) return `Parcela ${tx.installmentNumber}/${tx.installmentTotal}`;
-  if (tx.recurrenceGroupId) return "Recorrência";
-  if (tx.kind === "income") return "Entrada";
-  if (tx.kind === "transfer") return "Transferência";
-  return "Lançamento";
-}
-
-function getModeGroupKey(tx: Transaction): string {
-  if (tx.isPix) return "Pix";
-  if (tx.installmentNumber && tx.installmentTotal) return "Parcelamento";
-  if (tx.recurrenceGroupId) return "Recorrência";
-  if (tx.kind === "income") return "Entrada";
-  if (tx.kind === "transfer") return "Transferência";
-  return "Avulso";
-}
 
 function GroupIcon({ group }: { group: FilterGroup }) {
   switch (group) {
@@ -152,9 +123,9 @@ export function MesScreen({
     showToast,
   } = useApp();
 
-  // Apenas 2 seções principais: Receitas e Despesas (clicar na ativa mostra ambas)
-  const [section, setSection] = useState<"income" | "expense" | null>("expense");
-  const [includePending, setIncludePending] = useState(false);
+  // 3 seções principais: Receitas, Despesas e Transferências (clicar na ativa mostra todas)
+  const [section, setSection] = useState<"income" | "expense" | "transfer" | null>("expense");
+  const [includePending, setIncludePending] = useState(true);
   const [selectedFilters, setSelectedFilters] = useState<string[]>([]);
   const [filterQuery, setFilterQuery] = useState("");
   const [showFilters, setShowFilters] = useState(false);
@@ -237,35 +208,52 @@ export function MesScreen({
   const accounts = overview?.accounts || [];
   const categories = overview?.categories || [];
   const transactions = overview?.transactions || [];
+  const investments = overview?.investments || [];
 
   const bankById = useMemo(() => new Map(banks.map((b) => [b.id, b])), [banks]);
   const accById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const catById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
   const walletAcc = useMemo(() => accounts.find((a) => a.type === "wallet"), [accounts]);
 
-  // Catálogo completo de opções de filtro para o popover multi-seleção
-  const allFilterOptions = useMemo<FilterOption[]>(() => {
-    const opts: FilterOption[] = [
-      { id: "orig:planejamento", label: "Previstos & Planejamento", group: "origem", groupLabel: "Origem" },
-      { id: "orig:open_finance", label: "Open Finance · Imutáveis", group: "origem", groupLabel: "Origem" },
-      { id: "orig:ia", label: "Lançados pela IA", group: "origem", groupLabel: "Origem" },
-      { id: "mod:pix", label: "Pix", group: "modalidade", groupLabel: "Modalidade" },
-      { id: "mod:parcelamento", label: "Parcelamento", group: "modalidade", groupLabel: "Modalidade" },
-      { id: "mod:recorrencia", label: "Recorrência", group: "modalidade", groupLabel: "Modalidade" },
-      { id: "mod:transferencia", label: "Transferências", group: "modalidade", groupLabel: "Modalidade" },
-      { id: "mod:estornado", label: "Estornados", group: "modalidade", groupLabel: "Modalidade" },
-    ];
-    for (const b of banks) {
-      opts.push({ id: `bank:${b.slug}`, label: b.name, group: "banco", groupLabel: "Banco" });
-    }
-    if (walletAcc) {
-      opts.push({ id: "bank:carteira", label: "Carteira", group: "banco", groupLabel: "Conta" });
-    }
-    for (const c of categories) {
-      opts.push({ id: `cat:${c.id}`, label: c.name, group: "categoria", groupLabel: "Categoria" });
-    }
-    return opts;
-  }, [banks, walletAcc, categories]);
+  const monthView = useMemo(
+    () =>
+      buildMonthTableView({
+        banks,
+        accounts,
+        categories,
+        transactions,
+        activeBankFilter,
+        includePending,
+        selectedFilters,
+        query,
+        section,
+        sortLevels,
+        groupDepth,
+      }),
+    [
+      banks,
+      accounts,
+      categories,
+      transactions,
+      activeBankFilter,
+      includePending,
+      selectedFilters,
+      query,
+      section,
+      sortLevels,
+      groupDepth,
+    ]
+  );
+
+  const {
+    viewScope,
+    allFilterOptions,
+    negativeAccounts,
+    bankScopedAllStatus,
+    tableBaseTransactions,
+    filtered,
+    groupedRows,
+  } = monthView;
 
   const filterOptById = useMemo(() => new Map(allFilterOptions.map((o) => [o.id, o])), [allFilterOptions]);
 
@@ -278,190 +266,9 @@ export function MesScreen({
     setActiveBankFilter("todos");
   };
 
-  const negativeAccounts = useMemo(
-    () => accounts.filter((a) => a.type === "checking" && a.balanceCents < 0),
-    [accounts]
-  );
-
-  const getBankName = (tx: Transaction) => {
-    const acc = accById.get(tx.accountId);
-    const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
-    return bank ? bank.name : acc?.name || "Carteira";
-  };
-
-  const getGroupValue = (tx: Transaction, col: SortCol): string => {
-    switch (col) {
-      case "date":
-        return formatShortDate(tx.date);
-      case "bank":
-        return getBankName(tx);
-      case "mode":
-        return getModeGroupKey(tx);
-      case "description":
-        return (tx.description[0] || "#").toUpperCase();
-      case "amount":
-        return tx.amountCents >= 100000 ? "Acima de R$ 1.000" : tx.amountCents >= 20000 ? "R$ 200 a R$ 1.000" : "Até R$ 200";
-    }
-  };
-
-  const compareByCol = (a: Transaction, b: Transaction, col: SortCol, dir: SortDir): number => {
-    let cmp = 0;
-    switch (col) {
-      case "date":
-        cmp = a.date.localeCompare(b.date);
-        break;
-      case "description":
-        cmp = a.description.localeCompare(b.description, "pt-BR");
-        break;
-      case "bank":
-        cmp = getBankName(a).localeCompare(getBankName(b), "pt-BR");
-        break;
-      case "mode":
-        cmp = getModeLabel(a).localeCompare(getModeLabel(b), "pt-BR");
-        break;
-      case "amount":
-        cmp = a.amountCents - b.amountCents;
-        break;
-    }
-    return dir === "asc" ? cmp : -cmp;
-  };
-
   const handleHeaderSort = (col: SortCol, multi: boolean) => {
-    setSortLevels((prev) => {
-      const idx = prev.findIndex((s) => s.col === col);
-      if (multi) {
-        if (idx >= 0) {
-          const next = [...prev];
-          next[idx] = { col, dir: next[idx].dir === "asc" ? "desc" : "asc" };
-          return next;
-        }
-        if (prev.length < 2) return [...prev, { col, dir: "asc" }];
-        return [prev[0], { col, dir: "asc" }];
-      }
-      if (idx === 0 && prev.length === 1) {
-        return [{ col, dir: prev[0].dir === "asc" ? "desc" : "asc" }];
-      }
-      return [{ col, dir: col === "date" || col === "amount" ? "desc" : "asc" }];
-    });
+    setSortLevels((prev) => nextSortLevels(prev, col, multi));
   };
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const origFilters = selectedFilters.filter((id) => id.startsWith("orig:"));
-    const modFilters = selectedFilters.filter((id) => id.startsWith("mod:"));
-    const bankFilters = selectedFilters.filter((id) => id.startsWith("bank:")).map((id) => id.slice(5));
-    const catFilters = selectedFilters.filter((id) => id.startsWith("cat:")).map((id) => id.slice(4));
-    const wantsTransfers = modFilters.includes("mod:transferencia");
-
-    return transactions
-      .filter((t) => {
-        if (wantsTransfers) {
-          if (t.kind !== "transfer") return false;
-        } else if (section && t.kind !== section) {
-          return false;
-        }
-
-        if (origFilters.length > 0) {
-          const okOrig = origFilters.some((f) => {
-            if (f === "orig:planejamento") return !isOpenFinanceTx(t);
-            if (f === "orig:open_finance") return isOpenFinanceTx(t);
-            if (f === "orig:ia") return t.aiCreated;
-            return false;
-          });
-          if (!okOrig) return false;
-        }
-
-        const nonTransferMods = modFilters.filter((f) => f !== "mod:transferencia");
-        if (nonTransferMods.length > 0) {
-          const okMod = nonTransferMods.some((f) => {
-            if (f === "mod:pix") return t.isPix;
-            if (f === "mod:parcelamento") return Boolean(t.installmentNumber && t.installmentTotal);
-            if (f === "mod:recorrencia") return Boolean(t.recurrenceGroupId);
-            if (f === "mod:estornado") return t.refunded;
-            return false;
-          });
-          if (!okMod) return false;
-        }
-
-        const acc = accById.get(t.accountId);
-        const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
-
-        if (activeBankFilter !== "todos") {
-          if (activeBankFilter === "carteira") {
-            if (acc?.type !== "wallet") return false;
-          } else if (bank?.slug !== activeBankFilter && bank?.id !== activeBankFilter) {
-            return false;
-          }
-        }
-
-        if (bankFilters.length > 0) {
-          const okBank = bankFilters.some((slug) =>
-            slug === "carteira" ? acc?.type === "wallet" : bank?.slug === slug
-          );
-          if (!okBank) return false;
-        }
-
-        if (catFilters.length > 0) {
-          if (!t.categoryId || !catFilters.includes(t.categoryId)) return false;
-        }
-
-        if (q) {
-          const catName = t.categoryId ? catById.get(t.categoryId)?.name.toLowerCase() || "" : "";
-          const bankName = getBankName(t).toLowerCase();
-          const match =
-            t.description.toLowerCase().includes(q) ||
-            catName.includes(q) ||
-            bankName.includes(q) ||
-            t.tags.some((tg) => tg.toLowerCase().includes(q));
-          if (!match) return false;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        for (const lvl of sortLevels) {
-          const c = compareByCol(a, b, lvl.col, lvl.dir);
-          if (c !== 0) return c;
-        }
-        return b.date.localeCompare(a.date);
-      });
-  }, [transactions, section, selectedFilters, activeBankFilter, query, sortLevels, accById, bankById, catById]);
-
-  const groupedRows = useMemo(() => {
-    const effectiveDepth = Math.min(groupDepth, sortLevels.length) as 0 | 1 | 2;
-    if (effectiveDepth === 0) {
-      return [{ key: "__flat__", label: "", subGroups: [{ key: "__flat__", label: "", items: filtered }] }];
-    }
-    const lvl1 = sortLevels[0];
-    const lvl2 = effectiveDepth === 2 ? sortLevels[1] : null;
-    const map1 = new Map<string, Transaction[]>();
-    for (const tx of filtered) {
-      const k1 = getGroupValue(tx, lvl1.col);
-      const arr = map1.get(k1) || [];
-      arr.push(tx);
-      map1.set(k1, arr);
-    }
-    return Array.from(map1.entries()).map(([k1, items1]) => {
-      if (!lvl2) {
-        return { key: k1, label: k1, subGroups: [{ key: "__flat__", label: "", items: items1 }] };
-      }
-      const map2 = new Map<string, Transaction[]>();
-      for (const tx of items1) {
-        const k2 = getGroupValue(tx, lvl2.col);
-        const arr = map2.get(k2) || [];
-        arr.push(tx);
-        map2.set(k2, arr);
-      }
-      return {
-        key: k1,
-        label: k1,
-        subGroups: Array.from(map2.entries()).map(([k2, items2]) => ({
-          key: `${k1}::${k2}`,
-          label: k2,
-          items: items2,
-        })),
-      };
-    });
-  }, [filtered, groupDepth, sortLevels]);
 
   // Opções visíveis no popover de filtros (selecionados no topo, depois os demais)
   const popoverFilterLists = useMemo(() => {
@@ -500,14 +307,92 @@ export function MesScreen({
     }
   };
 
+  const handleToggleInternalTransfer = async (tx: Transaction) => {
+    if (tx.kind === "transfer") return;
+    const isNeutralizedHere = isTransactionNeutralizedInView(tx, viewScope);
+    const nextOverride = computeNextInternalTransferOverride(tx, viewScope);
+    try {
+      await api.setTransactionInternalTransfer(activeBookId, tx.id, nextOverride);
+      await refresh();
+      showToast({
+        text: isNeutralizedHere
+          ? `"${tx.description}" voltou para ${tx.kind === "income" ? "Receitas" : "Despesas"}.`
+          : viewScope === "bank"
+            ? `"${tx.description}" movido para Neutros (não conta neste banco nem em Minhas Finanças).`
+            : `"${tx.description}" movido para Neutros em Minhas Finanças.`,
+        tone: "success",
+      });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    }
+  };
+
+  const handleStopRecurrence = async (tx: Transaction) => {
+    if (!tx.recurrenceGroupId) return;
+    try {
+      await api.stopRecurrence(activeBookId, tx.recurrenceGroupId);
+      await refresh();
+      showToast({
+        text: `Recorrência "${tx.description}" encerrada para os próximos meses.`,
+        tone: "success",
+      });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    }
+  };
+
+  const renderInternalTransferButton = (tx: Transaction, isCardAccount: boolean) => {
+    if (tx.kind === "transfer" || isCardAccount) return null;
+    const isNeutralizedHere = isTransactionNeutralizedInView(tx, viewScope);
+    const isInternal = isInternalTransferTx(tx);
+    const tooltip = isNeutralizedHere
+      ? "Desmarcar neutro (voltar para Receitas/Despesas)"
+      : viewScope === "bank"
+        ? isInternal
+          ? "Já neutro em Minhas Finanças — clique para neutralizar também neste banco"
+          : "Marcar como neutro (tira de Receitas/Despesas neste banco e em Minhas Finanças)"
+        : "Marcar como transferência interna (tira de Receitas/Despesas em Minhas Finanças)";
+    return (
+      <button
+        type="button"
+        onClick={() => handleToggleInternalTransfer(tx)}
+        title={tooltip}
+        aria-label={
+          isNeutralizedHere
+            ? `Desmarcar neutro de ${tx.description}`
+            : `Marcar ${tx.description} como neutro`
+        }
+        className={`p-1 rounded cursor-pointer transition-colors ${
+          isNeutralizedHere || isInternal
+            ? "text-folio-accent-text bg-folio-accent-soft hover:opacity-85"
+            : "text-folio-muted hover:text-folio-text hover:bg-folio-subtle"
+        }`}
+      >
+        <ArrowLeftRight className="w-3.5 h-3.5" />
+      </button>
+    );
+  };
+
   if (overviewError) return <ErrorCard message={overviewError} onRetry={refresh} />;
   if (loadingOverview && !overview) return <MonthSkeleton />;
   if (!overview) return null;
 
-  const { summary, patrimony } = overview;
-  const activeKpi = includePending && summary.projected ? summary.projected : summary;
-  const expenseRatio = activeKpi.incomeCents > 0 ? Math.round((activeKpi.expenseCents / activeKpi.incomeCents) * 100) : 0;
-  const pendingCount = transactions.filter((t) => t.status === "pending").length;
+  const { patrimony } = overview;
+
+  // KPIs espelham exatamente as seções Receitas e Despesas da tabela do mês (ADR-0009: transferências internas neutralizadas por escopo)
+  const tableIncomeTxs = tableBaseTransactions.filter(
+    (t) => t.kind === "income" && !isTransactionNeutralizedInView(t, viewScope)
+  );
+  const tableExpenseTxs = tableBaseTransactions.filter(
+    (t) => t.kind === "expense" && !isTransactionNeutralizedInView(t, viewScope)
+  );
+  const tableTransferTxs = tableBaseTransactions.filter((t) => isTransactionNeutralizedInView(t, viewScope));
+  const incomeCents = tableIncomeTxs.reduce((s, t) => s + t.amountCents, 0);
+  const expenseCents = tableExpenseTxs.reduce((s, t) => s + t.amountCents, 0);
+  const netCents = incomeCents - expenseCents;
+  const savingsPct = incomeCents > 0 ? Math.round((netCents / incomeCents) * 100) : 0;
+  const expenseRatio = incomeCents > 0 ? Math.round((expenseCents / incomeCents) * 100) : 0;
+  const pendingCount = bankScopedAllStatus.filter((t) => t.status === "pending").length;
 
   const bankStrip = banks.map((b) => {
     const bankAccs = accounts.filter((a) => a.bankId === b.id);
@@ -518,11 +403,59 @@ export function MesScreen({
     const reserveCents = overview.reserves
       .filter((r) => accIds.has(r.checkingAccountId))
       .reduce((s, r) => s + r.balanceCents, 0);
-    return { bank: b, cc, card, inv, reserveCents };
+    return { bank: b, cc, card, inv, reserveCents, filterKey: getBankFilterKey(b) };
   });
 
-  const incomeCount = transactions.filter((t) => t.kind === "income").length;
-  const expenseCount = transactions.filter((t) => t.kind === "expense").length;
+  const selectedBankEntry =
+    activeBankFilter !== "todos"
+      ? bankStrip.find((entry) => entry.filterKey === activeBankFilter || entry.bank.id === activeBankFilter) ?? null
+      : null;
+
+  // Card "Minhas Finanças": soma consolidada de todas as contas cadastradas no livro
+  const totalAllCashCents = accounts
+    .filter((a) => a.type !== "card")
+    .reduce((s, a) => s + a.balanceCents, 0);
+  const totalAllInvoicesCents = overview.invoices.reduce((s, i) => s + i.totalCents, 0);
+  const totalAllReservesCents = overview.reserves.reduce((s, r) => s + r.balanceCents, 0);
+  const isAllFinancesSelected = activeBankFilter === "todos";
+
+  const scopedFreeBalanceCents = selectedBankEntry
+    ? (selectedBankEntry.cc?.balanceCents ?? 0) -
+      (selectedBankEntry.inv && selectedBankEntry.inv.status !== "paid" ? selectedBankEntry.inv.remainingCents : 0)
+    : patrimony?.freeBalanceAfterInvoicesCents ?? null;
+
+  // Card Investimentos: agrupa investimentos cadastrados por banco (ou apenas o banco selecionado)
+  const scopedInvestments = selectedBankEntry
+    ? investments.filter((inv) => inv.bankId === selectedBankEntry.bank.id)
+    : activeBankFilter === "todos"
+      ? investments
+      : [];
+  const invByBank = new Map<string, number>();
+  for (const inv of scopedInvestments) {
+    if (inv.currentCents <= 0) continue;
+    invByBank.set(inv.bankId, (invByBank.get(inv.bankId) ?? 0) + inv.currentCents);
+  }
+  const totalInvestmentsCents = Array.from(invByBank.values()).reduce((s, v) => s + v, 0);
+  const investmentSlices: DonutSlice[] = Array.from(invByBank.entries())
+    .map(([bankId, totalCents]) => {
+      const bank = bankById.get(bankId);
+      const color =
+        bank?.slug === "custom"
+          ? bank.color || BANK_STYLES.custom.badgeBg
+          : (bank && BANK_STYLES[bank.slug]?.badgeBg) || bank?.color || BANK_STYLES.custom.badgeBg;
+      return {
+        categoryId: bankId,
+        name: bank?.name ?? "Outros",
+        color,
+        totalCents,
+        pct: totalInvestmentsCents > 0 ? Math.round((totalCents / totalInvestmentsCents) * 100) : 0,
+      };
+    })
+    .sort((a, b) => b.totalCents - a.totalCents);
+
+  const incomeCount = tableIncomeTxs.length;
+  const expenseCount = tableExpenseTxs.length;
+  const transferCount = tableTransferTxs.length;
   const totalActiveFilters = selectedFilters.length + (activeBankFilter !== "todos" ? 1 : 0);
 
   const renderSortIcon = (col: SortCol) => {
@@ -631,7 +564,7 @@ export function MesScreen({
             </span>
           </div>
           <div className="text-[22px] font-bold tracking-tight tabular-nums text-folio-receita">
-            {formatBRL(activeKpi.incomeCents)}
+            {formatBRL(incomeCents)}
           </div>
           <div className="text-xs text-folio-muted tabular-nums">
             {incomeCount} {incomeCount === 1 ? "entrada" : "entradas"}
@@ -646,47 +579,95 @@ export function MesScreen({
             </span>
           </div>
           <div className="text-[22px] font-bold tracking-tight tabular-nums text-folio-despesa">
-            {formatBRL(activeKpi.expenseCents)}
+            {formatBRL(expenseCents)}
           </div>
           <div className="text-xs text-folio-muted tabular-nums">{expenseRatio}% das receitas</div>
         </div>
 
         <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
-            <span className="text-[13px] font-semibold text-folio-muted">Economia · Saldo</span>
+            <span className="text-[13px] font-semibold text-folio-muted">Saldo</span>
             <span className="w-8 h-8 rounded-lg bg-folio-accent-soft text-folio-accent-text flex items-center justify-center">
               <PiggyBank className="w-4 h-4" />
             </span>
           </div>
-          <div className={`text-[22px] font-bold tracking-tight tabular-nums ${activeKpi.netCents >= 0 ? "text-folio-accent-text" : "text-folio-despesa"}`}>
-            {formatBRL(activeKpi.netCents)}
+          <div className={`text-[22px] font-bold tracking-tight tabular-nums ${netCents >= 0 ? "text-folio-accent-text" : "text-folio-despesa"}`}>
+            {formatBRL(netCents)}
           </div>
           <div className="text-xs font-semibold text-folio-receita tabular-nums flex items-center justify-between gap-2">
-            <span>{activeKpi.savingsPct >= 0 ? `+${activeKpi.savingsPct}% economizado` : `${activeKpi.savingsPct}% déficit`}</span>
-            {patrimony && (
+            <span>{savingsPct >= 0 ? `+${savingsPct}% economizado` : `${savingsPct}% déficit`}</span>
+            {scopedFreeBalanceCents !== null && (
               <span className="text-[11px] font-medium text-folio-muted" title="Liquidez menos faturas em aberto">
-                Livre: {formatBRL(patrimony.freeBalanceAfterInvoicesCents)}
+                Livre: {formatBRL(scopedFreeBalanceCents)}
               </span>
             )}
           </div>
         </div>
 
         <div className="bg-folio-surface border border-folio-line rounded-2xl p-3 flex items-center min-w-0">
-          <DonutChart slices={activeKpi.byCategory} totalCents={activeKpi.expenseCents} compact />
+          <DonutChart
+            slices={investmentSlices}
+            totalCents={totalInvestmentsCents}
+            compact
+            title="Investimentos"
+            emptyLabel="Nenhum investimento cadastrado."
+            centerEmptyLabel="Investimentos"
+            centerEmptyValue="R$ 0,00"
+            unitSingular="banco"
+            unitPlural="bancos"
+            showValues
+          />
         </div>
       </div>
 
-      {/* Strip dos Bancos + Carteira: 1 clique filtra, 2 cliques abre a tela do banco */}
+      {/* Strip Minhas Finanças (todas as contas) + Bancos: 1 clique filtra, 2 cliques abre a tela do banco */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        {bankStrip.map(({ bank, cc, inv, reserveCents }) => {
+        <button
+          type="button"
+          onClick={() => setActiveBankFilter("todos")}
+          aria-pressed={isAllFinancesSelected}
+          className="text-left bg-folio-surface rounded-xl p-3.5 border transition duration-150 cursor-pointer hover:-translate-y-0.5"
+          style={{
+            borderColor: isAllFinancesSelected
+              ? "var(--folio-accent)"
+              : totalAllCashCents < 0
+                ? "var(--folio-aviso)"
+                : "var(--folio-line)",
+            borderWidth: isAllFinancesSelected || totalAllCashCents < 0 ? 1.5 : 1,
+            backgroundColor: isAllFinancesSelected ? "var(--folio-accent-soft)" : "var(--folio-surface)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-6 h-6 rounded-md bg-folio-accent text-folio-on-accent flex items-center justify-center shrink-0">
+                <Wallet className="w-3.5 h-3.5" />
+              </span>
+              <span className="text-xs font-bold text-folio-text truncate">Minhas Finanças</span>
+            </div>
+            {totalAllCashCents < 0 && <TriangleAlert className="w-3.5 h-3.5 text-folio-aviso shrink-0" />}
+          </div>
+          <div className={`text-sm font-bold tabular-nums ${totalAllCashCents < 0 ? "text-folio-aviso" : "text-folio-text"}`}>
+            {formatBRL(totalAllCashCents)}
+          </div>
+          <div className="text-[11px] text-folio-muted mt-0.5 truncate tabular-nums">
+            {totalAllInvoicesCents > 0 ? `Faturas ${formatBRL(totalAllInvoicesCents)}` : "Todas as contas"}
+          </div>
+          {totalAllReservesCents > 0 && (
+            <div className="text-[11px] font-semibold text-folio-receita mt-0.5 truncate tabular-nums">
+              Reservas {formatBRL(totalAllReservesCents)}
+            </div>
+          )}
+        </button>
+
+        {bankStrip.map(({ bank, cc, inv, reserveCents, filterKey }) => {
           const st = BANK_STYLES[bank.slug] || BANK_STYLES.custom;
           const isNeg = (cc?.balanceCents ?? 0) < 0;
-          const isSelected = activeBankFilter === bank.slug;
+          const isSelected = activeBankFilter === filterKey || activeBankFilter === bank.id;
           return (
             <button
               key={bank.id}
               type="button"
-              onClick={() => setActiveBankFilter(isSelected ? "todos" : bank.slug)}
+              onClick={() => setActiveBankFilter(isSelected ? "todos" : filterKey)}
               onDoubleClick={() => openBankDetail(bank.id)}
               aria-pressed={isSelected}
               className="text-left bg-folio-surface rounded-xl p-3.5 border transition duration-150 cursor-pointer hover:-translate-y-0.5"
@@ -700,7 +681,7 @@ export function MesScreen({
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className="w-6 h-6 rounded-md text-[10px] font-bold text-white flex items-center justify-center shrink-0"
-                    style={{ backgroundColor: st.badgeBg }}
+                    style={{ backgroundColor: bank.slug === "custom" && bank.color ? bank.color : st.badgeBg }}
                   >
                     {bank.monogram}
                   </span>
@@ -722,28 +703,6 @@ export function MesScreen({
             </button>
           );
         })}
-
-        {walletAcc && (
-          <button
-            type="button"
-            onClick={() => setActiveBankFilter(activeBankFilter === "carteira" ? "todos" : "carteira")}
-            aria-pressed={activeBankFilter === "carteira"}
-            className="text-left bg-folio-surface rounded-xl p-3.5 border transition duration-150 cursor-pointer hover:-translate-y-0.5"
-            style={{
-              borderColor: activeBankFilter === "carteira" ? "var(--bank-wallet)" : "var(--folio-line)",
-              borderWidth: activeBankFilter === "carteira" ? 1.5 : 1,
-            }}
-          >
-            <div className="flex items-center gap-2 mb-1.5">
-              <span className="w-6 h-6 rounded-md bg-folio-subtle text-folio-text-sec flex items-center justify-center shrink-0">
-                <Wallet className="w-3.5 h-3.5" />
-              </span>
-              <span className="text-xs font-bold text-folio-text truncate">Carteira</span>
-            </div>
-            <div className="text-sm font-bold tabular-nums text-folio-text">{formatBRL(walletAcc.balanceCents)}</div>
-            <div className="text-[11px] text-folio-muted mt-0.5 truncate">Dinheiro vivo</div>
-          </button>
-        )}
       </div>
 
       {/* Tabela Compacta: 2 seções (Receitas / Despesas) + Popover Filtros estilo checklist + Popover Ordenar/Agrupar */}
@@ -778,6 +737,19 @@ export function MesScreen({
               >
                 Despesas ({expenseCount})
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={section === "transfer"}
+                onClick={() => setSection((curr) => (curr === "transfer" ? null : "transfer"))}
+                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer tabular-nums ${
+                  section === "transfer"
+                    ? "bg-folio-surface text-folio-accent-text shadow-xs"
+                    : "text-folio-muted hover:text-folio-text"
+                }`}
+              >
+                Neutros ({transferCount})
+              </button>
             </div>
 
             {activeBankFilter !== "todos" && (
@@ -789,7 +761,7 @@ export function MesScreen({
                 <span>
                   {activeBankFilter === "carteira"
                     ? "Carteira"
-                    : banks.find((b) => b.slug === activeBankFilter)?.name || activeBankFilter}
+                    : selectedBankEntry?.bank.name || activeBankFilter}
                 </span>
                 <X className="w-3 h-3" />
               </button>
@@ -1209,12 +1181,27 @@ export function MesScreen({
                               </td>
                               <td className="py-1.5 px-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                                 {isOF ? (
-                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-folio-subtle text-folio-muted">
-                                    <Lock className="w-2.5 h-2.5" />
-                                    Imutável
-                                  </span>
+                                  <div className="inline-flex items-center gap-1">
+                                    {tx.recurrenceGroupId && tx.recurrenceActive && tx.status === "pending" && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleStopRecurrence(tx)}
+                                        title="Encerrar recorrência (cancelar esta assinatura nos meses futuros)"
+                                        aria-label={`Encerrar recorrência de ${tx.description}`}
+                                        className="p-1 rounded cursor-pointer text-folio-despesa hover:bg-folio-despesa-soft transition-colors"
+                                      >
+                                        <Ban className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    {renderInternalTransferButton(tx, acc?.type === "card")}
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-folio-subtle text-folio-muted">
+                                      <Lock className="w-2.5 h-2.5" />
+                                      {tx.externalId?.startsWith("pluggy_rec:") ? "Projetado" : "Imutável"}
+                                    </span>
+                                  </div>
                                 ) : (
                                   <div className="inline-flex items-center gap-0.5">
+                                    {renderInternalTransferButton(tx, acc?.type === "card")}
                                     <button
                                       type="button"
                                       onClick={() => handleToggleStatus(tx)}

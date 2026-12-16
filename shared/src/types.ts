@@ -17,6 +17,9 @@ export type InvoiceStatus = "open" | "paid" | "overdue";
 export type ReserveMode = "comum" | "turbo";
 export type InvestmentType = "cdb" | "tesouro" | "lci_lca" | "acoes" | "fiis" | "fundos" | "cripto" | "outros";
 export type TransactionSource = "manual" | "ai" | "open_finance";
+export type InternalTransferScope = "none" | "cross_bank" | "same_bank" | "offset";
+export type InternalTransferOverride = "internal" | "same_bank" | "normal";
+export type TransactionViewScope = "all" | "bank";
 
 export interface Investment {
   id: string;
@@ -124,6 +127,28 @@ export interface Transaction {
   userCorrected: boolean; // ADR-0005: após correção humana (ou estorno), IA precisa de sim no chat
   source?: TransactionSource; // manual | ai | open_finance (ADR-0005 + ADR-0007)
   externalId?: string | null; // deduplicação idempotente para Open Finance (Fase 2)
+  internalTransferScope?: InternalTransferScope; // ADR-0009: classificação efetiva (auto + override)
+  internalTransferOverride?: InternalTransferOverride | null; // ADR-0009: marcação manual do usuário
+  competenceOffsetMonths?: number | null; // 0 (padrão) ou -1 (ex.: salário pago dias 1-10 referente ao mês anterior)
+  createdAt: string;
+}
+
+export interface RecurringRule {
+  id: string;
+  bookId: string;
+  accountId: string;
+  kind: "income" | "expense";
+  description: string;
+  amountCents: number;
+  dayOfMonth: number; // 1..31
+  startDate: string; // YYYY-MM-DD
+  endDate?: string | null; // null = sem data fim
+  categoryId?: string | null;
+  tags: string[];
+  isPix: boolean;
+  competenceOffsetMonths: number;
+  active: boolean;
+  source: TransactionSource;
   createdAt: string;
 }
 
@@ -146,13 +171,19 @@ export interface InvoiceCycle {
   bankSlug: BankSlug;
   last4: string;
   cycleKey: string; // YYYY-MM (mês de fechamento)
+  paymentMonth: string; // YYYY-MM (Caixa: mês do vencimento oficial)
+  competenceMonth: string; // YYYY-MM (Competência: ponto médio [periodStart, periodEnd])
   periodStart: string; // YYYY-MM-DD
   periodEnd: string; // YYYY-MM-DD (dia de fechamento)
   dueDate: string; // YYYY-MM-DD
   closingDay: number;
   dueDay: number;
   limitCents: number;
-  totalCents: number; // líquido de créditos/estornos do ciclo (>= 0)
+  totalCents: number; // valor oficial real da fatura (em cartões OF não inclui previsto manual)
+  officialTotalCents: number; // total real do Open Finance (ou total do ciclo em cartões manuais)
+  unlistedOpenFinanceCents: number; // diferença oficial do banco não detalhada item a item (>= 0)
+  manualForecastCents: number; // soma dos lançamentos manuais/IA previstos nesta fatura
+  projectedTotalCents: number; // officialTotalCents + manualForecastCents
   refundedCents: number; // total estornado/creditado no ciclo
   paidCents: number; // total efetivamente pago neste ciclo via transferências invoice_payment
   remainingCents: number; // falta pagar neste ciclo (>= 0)
@@ -309,4 +340,62 @@ export interface OpenFinanceSyncResult {
   skippedCount: number;
   errors: string[];
   syncedAt: string;
+}
+
+export interface CashFlowProjectionInvoice {
+  cardId: string;
+  cardName: string;
+  cycleKey: string;
+  paymentMonth: string;
+  competenceMonth: string;
+  closingDate: string;
+  dueDate: string;
+  status: InvoiceStatus;
+  officialTotalCents: number;
+  unlistedOpenFinanceCents: number;
+  manualForecastCents: number;
+  projectedTotalCents: number;
+}
+
+export interface CashFlowProjectionMonth {
+  month: string; // YYYY-MM (Caixa)
+  startingBalanceCents: number;
+  incomeCents: number;
+  invoicesOfficialCents: number;
+  invoicesManualForecastCents: number;
+  invoicesProjectedCents: number;
+  checkingExpensesCents: number;
+  totalExpensesCents: number;
+  netCents: number;
+  endingBalanceCents: number;
+  invoices: CashFlowProjectionInvoice[];
+}
+
+export interface CashFlowProjection {
+  book: { id: string; name: string };
+  startMonth: string;
+  months: CashFlowProjectionMonth[];
+  lowestMonth: { month: string; endingBalanceCents: number } | null;
+  highestMonth: { month: string; endingBalanceCents: number } | null;
+  finalEndingBalanceCents: number;
+}
+
+export interface BookWithStats extends Book {
+  totalBalanceCents: number;
+  bankCount: number;
+  patrimony: PatrimonySummary;
+}
+
+export interface BookOverview {
+  book: Book;
+  banks: Bank[];
+  accounts: Account[];
+  categories: Category[];
+  tags: Tag[];
+  reserves: Reserve[];
+  investments: Investment[];
+  transactions: Transaction[];
+  invoices: InvoiceCycle[];
+  summary: MonthSummary;
+  patrimony: PatrimonySummary;
 }

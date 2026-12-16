@@ -1,322 +1,81 @@
 import {
-  computeInvoiceCycleDates,
+  classifyInternalTransfers,
   computeInvoiceCycleKey,
-  resolveInvoiceStatus,
+  isTransactionNeutralizedInView,
+  resolveIncomeCompetenceOffset,
+  shiftYearMonth,
   type Account,
-  type AiLogEntry,
   type Bank,
   type Book,
+  type CashFlowProjection,
+  type CashFlowProjectionInvoice,
+  type CashFlowProjectionMonth,
   type Category,
+  type InternalTransferOverride,
   type Investment,
   type InvestmentType,
   type InvoiceCycle,
-  type InvoicePayment,
   type InvoiceStatus,
-  type MonthCategorySlice,
-  type MonthKpiTotals,
   type MonthSummary,
   type PatrimonySummary,
+  type RecurringRule,
   type Reserve,
   type ReserveMode,
   type Tag,
   type Transaction,
   type TransactionSource,
   type TransactionStatus,
-  type TransferSubtype,
 } from "@folio/shared";
 import type { DbClient, DbExecutor } from "./db.js";
 import { newId, type AiEventBus } from "./auth.js";
+import { createLedgerOpenFinanceSeam } from "./ledger-open-finance.js";
+import { createLedgerAiSeam } from "./ledger-ai.js";
+import type { ClockPort } from "./open-finance-rules.js";
+import {
+  addMonthsIso,
+  assertAccountInBook,
+  assertBankInBook,
+  assertBookOwner,
+  assertCategoryInBook,
+  computeBookState,
+  computeKpiTotals,
+  formatBRLShort,
+  getTodayIso,
+  LedgerError,
+  mapAccountRaw,
+  mapBank,
+  mapBook,
+  mapInvestment,
+  mapRecurringRule,
+  mapReserve,
+  mapTransaction,
+  resolveAccountByRef,
+  resolveBankByRef,
+  resolveCategoryByRef,
+  resolveEffectiveStatus,
+  resolveReserveByRef,
+  syncAccountBalances,
+  type Actor,
+  type BookOverview,
+  type BookWithStats,
+} from "./ledger-state.js";
 
-export class LedgerError extends Error {
-  readonly statusCode: number;
-  readonly extra?: Record<string, unknown>;
+export {
+  LedgerError,
+  mapAccountRaw,
+  mapBank,
+  mapBook,
+  mapInvestment,
+  mapRecurringRule,
+  mapReserve,
+  mapTransaction,
+  resolveEffectiveStatus,
+  type Actor,
+  type BookOverview,
+  type BookWithStats,
+};
 
-  constructor(message: string, statusCode = 400, extra?: Record<string, unknown>) {
-    super(message);
-    this.name = "LedgerError";
-    this.statusCode = statusCode;
-    this.extra = extra;
-  }
-}
-
-export type Actor =
-  | { kind: "human" }
-  | { kind: "ai"; confirmedInChat?: boolean; toolName?: string };
-
-export interface BookWithStats extends Book {
-  totalBalanceCents: number;
-  bankCount: number;
-  patrimony: PatrimonySummary;
-}
-
-export interface BookOverview {
-  book: Book;
-  banks: Bank[];
-  accounts: Account[];
-  categories: Category[];
-  tags: Tag[];
-  reserves: Reserve[];
-  investments: Investment[];
-  transactions: Transaction[];
-  invoices: InvoiceCycle[];
-  summary: MonthSummary;
-  patrimony: PatrimonySummary;
-}
-
-function getTodayIso(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function getMonthEndIso(year: number, month: number): string {
-  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  return `${year}-${String(month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
-}
-
-export function resolveEffectiveStatus(
-  tx: { date: string; status: TransactionStatus; statusManual: boolean },
-  todayIso = getTodayIso()
-): TransactionStatus {
-  if (tx.statusManual) return tx.status;
-  return tx.date.slice(0, 10) <= todayIso ? "realized" : "pending";
-}
-
-export function mapBook(r: Record<string, unknown>): Book {
-  return {
-    id: String(r.id),
-    userId: String(r.user_id),
-    name: String(r.name),
-    type: r.type as Book["type"],
-    color: String(r.color),
-    createdAt: String(r.created_at),
-  };
-}
-
-export function mapBank(r: Record<string, unknown>): Bank {
-  return {
-    id: String(r.id),
-    bookId: String(r.book_id),
-    name: String(r.name),
-    slug: r.slug as Bank["slug"],
-    monogram: String(r.monogram),
-    color: String(r.color),
-    createdAt: String(r.created_at),
-  };
-}
-
-export function mapAccountRaw(r: Record<string, unknown>): Account {
-  const initialBalanceCents =
-    r.initial_balance_cents != null ? Number(r.initial_balance_cents) : Number(r.balance_cents);
-  const balanceCents = Number(r.balance_cents);
-  return {
-    id: String(r.id),
-    bookId: String(r.book_id),
-    bankId: r.bank_id ? String(r.bank_id) : null,
-    name: String(r.name),
-    type: r.type as Account["type"],
-    initialBalanceCents,
-    balanceCents,
-    projectedBalanceCents: balanceCents,
-    last4: r.last4 ? String(r.last4) : null,
-    limitCents: r.limit_cents != null ? Number(r.limit_cents) : null,
-    closingDay: r.closing_day != null ? Number(r.closing_day) : null,
-    dueDay: r.due_day != null ? Number(r.due_day) : null,
-    agencyInfo: r.agency_info ? String(r.agency_info) : null,
-    createdAt: String(r.created_at),
-  };
-}
-
-export function mapTransaction(r: Record<string, unknown>, todayIso = getTodayIso()): Transaction {
-  const aiCreated = Boolean(Number(r.ai_created));
-  const rawSource = r.source ? String(r.source) : aiCreated ? "ai" : "manual";
-  const source: TransactionSource =
-    rawSource === "ai" || rawSource === "open_finance" ? rawSource : "manual";
-  const storedStatus: TransactionStatus = String(r.status || "realized") === "pending" ? "pending" : "realized";
-  const statusManual = Boolean(Number(r.status_manual || 0));
-  const date = String(r.date);
-  const effectiveStatus = resolveEffectiveStatus({ date, status: storedStatus, statusManual }, todayIso);
-
-  return {
-    id: String(r.id),
-    bookId: String(r.book_id),
-    accountId: String(r.account_id),
-    destinationAccountId: r.destination_account_id ? String(r.destination_account_id) : null,
-    linkedBookId: r.linked_book_id ? String(r.linked_book_id) : null,
-    linkedTransactionId: r.linked_transaction_id ? String(r.linked_transaction_id) : null,
-    reserveId: r.reserve_id ? String(r.reserve_id) : null,
-    investmentId: r.investment_id ? String(r.investment_id) : null,
-    refundOfTransactionId: r.refund_of_tx_id ? String(r.refund_of_tx_id) : null,
-    invoiceCycleKey: r.invoice_cycle_key ? String(r.invoice_cycle_key) : null,
-    kind: r.kind as Transaction["kind"],
-    transferSubtype: (r.transfer_subtype as TransferSubtype) ?? null,
-    status: effectiveStatus,
-    statusManual,
-    description: String(r.description),
-    amountCents: Number(r.amount_cents),
-    date,
-    categoryId: r.category_id ? String(r.category_id) : null,
-    tags: JSON.parse(String(r.tags_json || "[]")),
-    isPix: Boolean(Number(r.is_pix)),
-    refunded: Boolean(Number(r.refunded)),
-    installmentGroupId: r.installment_group_id ? String(r.installment_group_id) : null,
-    installmentNumber: r.installment_number != null ? Number(r.installment_number) : null,
-    installmentTotal: r.installment_total != null ? Number(r.installment_total) : null,
-    recurrenceGroupId: r.recurrence_group_id ? String(r.recurrence_group_id) : null,
-    recurrenceActive: Boolean(Number(r.recurrence_active)),
-    aiCreated,
-    aiModifiedAt: r.ai_modified_at ? String(r.ai_modified_at) : null,
-    userCorrected: Boolean(Number(r.user_corrected)),
-    source,
-    externalId: r.external_id ? String(r.external_id) : null,
-    createdAt: String(r.created_at),
-  };
-}
-
-export function mapReserve(r: Record<string, unknown>): Reserve {
-  return {
-    id: String(r.id),
-    bookId: String(r.book_id),
-    checkingAccountId: String(r.checking_account_id),
-    name: String(r.name),
-    balanceCents: Number(r.balance_cents),
-    yieldGainCents: Number(r.yield_gain_cents || 0),
-    goalCents: Number(r.goal_cents),
-    goalDate: r.goal_date ? String(r.goal_date) : null,
-    cdiAnnualPct: Number(r.cdi_annual_pct),
-    mode: r.mode as ReserveMode,
-    createdAt: String(r.created_at),
-  };
-}
-
-export function mapInvestment(r: Record<string, unknown>): Investment {
-  return {
-    id: String(r.id),
-    bookId: String(r.book_id),
-    bankId: String(r.bank_id),
-    checkingAccountId: r.checking_account_id ? String(r.checking_account_id) : null,
-    name: String(r.name),
-    type: String(r.type) as InvestmentType,
-    appliedCents: Number(r.applied_cents),
-    currentCents: Number(r.current_cents),
-    yieldGainCents: Number(r.yield_gain_cents || 0),
-    yieldInfo: r.yield_info ? String(r.yield_info) : null,
-    createdAt: String(r.created_at),
-  };
-}
-
-function addMonthsIso(isoDate: string, offset: number): string {
-  const [y, m, d] = isoDate.slice(0, 10).split("-").map(Number);
-  const target = new Date(Date.UTC(y, m - 1 + offset, 1));
-  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
-  target.setUTCDate(Math.min(d, lastDay));
-  return target.toISOString().slice(0, 10);
-}
-
-function formatBRLShort(cents: number): string {
-  return (cents / 100).toFixed(2).replace(".", ",");
-}
-
-function txDeltaForCashAccount(
-  tx: Transaction,
-  accountId: string,
-  hasLinkedRefund: Set<string>
-): number {
-  if (tx.kind === "income") {
-    return tx.accountId === accountId ? tx.amountCents : 0;
-  }
-  if (tx.kind === "expense") {
-    if (tx.accountId !== accountId) return 0;
-    // Estorno legado (sem lançamento de crédito vinculado) anula a despesa diretamente
-    if (tx.refunded && !hasLinkedRefund.has(tx.id)) return 0;
-    return -tx.amountCents;
-  }
-  if (tx.kind === "transfer") {
-    const sub = tx.transferSubtype;
-    if (sub === "accounts" || sub === "invoice_payment") {
-      let d = 0;
-      if (tx.accountId === accountId) d -= tx.amountCents;
-      if (tx.destinationAccountId === accountId) d += tx.amountCents;
-      return d;
-    }
-    if (sub === "books_out") {
-      return tx.accountId === accountId ? -tx.amountCents : 0;
-    }
-    if (sub === "books_in") {
-      return tx.accountId === accountId ? tx.amountCents : 0;
-    }
-    if (sub === "books") {
-      if (tx.accountId !== accountId) return 0;
-      return tx.description.endsWith("(entrada)") ? tx.amountCents : -tx.amountCents;
-    }
-    if (sub === "aporte" || sub === "investment_apply") {
-      return tx.accountId === accountId ? -tx.amountCents : 0;
-    }
-    if (sub === "resgate" || sub === "investment_redeem") {
-      return tx.accountId === accountId ? tx.amountCents : 0;
-    }
-  }
-  return 0;
-}
-
-function computeKpiTotals(
-  txs: Transaction[],
-  categories: Category[],
-  hasLinkedRefund: Set<string>
-): MonthKpiTotals {
-  // Estornos vinculados (refundOfTransactionId != null) abatem Despesas na categoria original, sem inflar Receitas
-  const incomeCents = txs
-    .filter((t) => t.kind === "income" && !t.refundOfTransactionId)
-    .reduce((s, t) => s + t.amountCents, 0);
-
-  let grossExpenseCents = 0;
-  let refundCreditsCents = 0;
-  const catTotals = new Map<string, number>();
-
-  for (const t of txs) {
-    if (t.kind === "expense") {
-      if (t.refunded && !hasLinkedRefund.has(t.id)) continue;
-      grossExpenseCents += t.amountCents;
-      const key = t.categoryId || "sem_cat";
-      catTotals.set(key, (catTotals.get(key) || 0) + t.amountCents);
-    } else if (t.kind === "income" && t.refundOfTransactionId) {
-      refundCreditsCents += t.amountCents;
-      const key = t.categoryId || "sem_cat";
-      catTotals.set(key, (catTotals.get(key) || 0) - t.amountCents);
-    }
-  }
-
-  const expenseCents = Math.max(0, grossExpenseCents - refundCreditsCents);
-  const netCents = incomeCents - expenseCents;
-  const savingsPct = incomeCents > 0 ? Math.round((netCents / incomeCents) * 100) : 0;
-
-  const catById = new Map(categories.map((c) => [c.id, c]));
-  const byCategory: MonthCategorySlice[] = Array.from(catTotals.entries())
-    .filter(([, total]) => total > 0)
-    .map(([cid, totalCents]) => {
-      const cat = catById.get(cid);
-      return {
-        categoryId: cid,
-        name: cat?.name ?? "Geral",
-        color: cat?.color ?? "#526275",
-        icon: cat?.icon ?? "tags",
-        totalCents,
-        pct: expenseCents > 0 ? Math.round((totalCents / expenseCents) * 100) : 0,
-      };
-    })
-    .sort((a, b) => b.totalCents - a.totalCents);
-
-  return { incomeCents, expenseCents, netCents, savingsPct, byCategory };
-}
-
-export function createLedger(db: DbClient, eventBus: AiEventBus) {
-  async function assertBookOwner(exec: DbExecutor, userId: string, bookId: string): Promise<Book> {
-    const row = await exec.get<Record<string, unknown>>(
-      "SELECT * FROM books WHERE id = $1 AND user_id = $2",
-      [bookId, userId]
-    );
-    if (!row) throw new LedgerError("Livro não encontrado.", 404);
-    return mapBook(row);
-  }
-
+export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?: ClockPort }) {
   async function resolveBook(userId: string, bookRef: unknown): Promise<Book | null> {
     if (typeof bookRef !== "string" || !bookRef.trim()) return null;
     const ref = bookRef.trim();
@@ -325,331 +84,6 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       [userId, ref]
     );
     return row ? mapBook(row) : null;
-  }
-
-  async function assertAccountInBook(exec: DbExecutor, bookId: string, accountId: string): Promise<Account> {
-    const row = await exec.get<Record<string, unknown>>(
-      "SELECT * FROM accounts WHERE id = $1 AND book_id = $2",
-      [accountId, bookId]
-    );
-    if (!row) throw new LedgerError("Conta não encontrada neste livro.", 404);
-    return mapAccountRaw(row);
-  }
-
-  async function assertBankInBook(exec: DbExecutor, bookId: string, bankId: string): Promise<Bank> {
-    const row = await exec.get<Record<string, unknown>>(
-      "SELECT * FROM banks WHERE id = $1 AND book_id = $2",
-      [bankId, bookId]
-    );
-    if (!row) throw new LedgerError("Banco não encontrado neste livro.", 404);
-    return mapBank(row);
-  }
-
-  async function assertCategoryInBook(exec: DbExecutor, bookId: string, categoryId: string): Promise<void> {
-    const row = await exec.get<{ id: string }>(
-      "SELECT id FROM categories WHERE id = $1 AND book_id = $2",
-      [categoryId, bookId]
-    );
-    if (!row) throw new LedgerError("Categoria não encontrada neste livro.", 404);
-  }
-
-  /**
-   * Deriva matematicamente todos os saldos (CC, Carteira, Cartão), faturas e as 5 camadas patrimoniais
-   * a partir de initial_balance_cents + lançamentos/transferências reais (ADR-0002 + ADR-0008).
-   */
-  async function computeBookState(
-    exec: DbExecutor,
-    bookId: string,
-    opts?: { year?: number; month?: number; cycleKey?: string; todayIso?: string }
-  ) {
-    const todayIso = opts?.todayIso ?? getTodayIso();
-    const todayYear = Number(todayIso.slice(0, 4));
-    const todayMonth = Number(todayIso.slice(5, 7));
-    const year = opts?.year ?? todayYear;
-    const month = opts?.month ?? todayMonth;
-    const monthPrefix = `${year}-${String(month).padStart(2, "0")}`;
-    const cycleKey = opts?.cycleKey ?? monthPrefix;
-    const monthEndIso = getMonthEndIso(year, month);
-    const currentCycleKey = todayIso.slice(0, 7);
-
-    const [banksR, accountsR, reservesR, investmentsR, allTxR, invoiceStatesR] = await Promise.all([
-      exec.query<Record<string, unknown>>("SELECT * FROM banks WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
-      exec.query<Record<string, unknown>>("SELECT * FROM accounts WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
-      exec.query<Record<string, unknown>>("SELECT * FROM reserves WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
-      exec.query<Record<string, unknown>>("SELECT * FROM investments WHERE book_id = $1 ORDER BY created_at DESC", [bookId]),
-      exec.query<Record<string, unknown>>(
-        "SELECT * FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC",
-        [bookId]
-      ),
-      exec.query<{ card_id: string; cycle_key: string; status: InvoiceStatus }>(
-        "SELECT card_id, cycle_key, status FROM invoice_states"
-      ),
-    ]);
-
-    const banks = banksR.map(mapBank);
-    const rawAccounts = accountsR.map(mapAccountRaw);
-    const reserves = reservesR.map(mapReserve);
-    const investments = investmentsR.map(mapInvestment);
-    const allTransactions = allTxR.map((r) => mapTransaction(r, todayIso));
-
-    const bankById = new Map(banks.map((b) => [b.id, b]));
-    const accNameById = new Map(rawAccounts.map((a) => [a.id, a.name]));
-    const hasLinkedRefund = new Set<string>();
-    for (const tx of allTransactions) {
-      if (tx.refundOfTransactionId) hasLinkedRefund.add(tx.refundOfTransactionId);
-    }
-
-    const stateByCardCycle = new Map<string, InvoiceStatus>();
-    for (const st of invoiceStatesR) {
-      stateByCardCycle.set(`${st.card_id}::${st.cycle_key}`, st.status);
-    }
-
-    // 1. Deriva saldos de CC e Carteira + métricas reais de Cartão
-    const cardDebtById = new Map<string, number>();
-    const accounts: Account[] = rawAccounts.map((acc) => {
-      if (acc.type === "card") {
-        const closingDay = acc.closingDay ?? 10;
-        // Ciclos marcados como 'paid' no modelo legado (sem transferências invoice_payment)
-        const paidCyclesWithTransfer = new Set<string>();
-        let payments = 0;
-        for (const tx of allTransactions) {
-          if (
-            tx.kind === "transfer" &&
-            tx.transferSubtype === "invoice_payment" &&
-            tx.destinationAccountId === acc.id &&
-            tx.status === "realized"
-          ) {
-            payments += tx.amountCents;
-            if (tx.invoiceCycleKey) paidCyclesWithTransfer.add(tx.invoiceCycleKey);
-          }
-        }
-
-        const isLegacyPaidCycle = (txDate: string): boolean => {
-          const ck = computeInvoiceCycleKey(txDate, closingDay);
-          return stateByCardCycle.get(`${acc.id}::${ck}`) === "paid" && !paidCyclesWithTransfer.has(ck);
-        };
-
-        let charges = 0;
-        let credits = 0;
-        for (const tx of allTransactions) {
-          if (tx.accountId !== acc.id) continue;
-          if (isLegacyPaidCycle(tx.date)) continue;
-          if (tx.kind === "expense") {
-            if (tx.refunded && !hasLinkedRefund.has(tx.id)) continue;
-            // Assinaturas/recorrências futuras (pending) NÃO comprometem limite nem viram passivo antes da cobrança
-            if (tx.recurrenceGroupId && tx.status === "pending") continue;
-            charges += tx.amountCents;
-          } else if (tx.kind === "income") {
-            credits += tx.amountCents;
-          }
-        }
-        // Dívida total real no cartão (faturas não pagas + parcelas futuras - créditos/pagamentos)
-        const totalDebtCents = charges - credits - payments;
-        const limitCents = acc.limitCents ?? 0;
-        const availableLimitCents = limitCents - totalDebtCents;
-        cardDebtById.set(acc.id, totalDebtCents);
-        return {
-          ...acc,
-          balanceCents: 0,
-          projectedBalanceCents: 0,
-          usedLimitCents: totalDebtCents,
-          availableLimitCents,
-          totalDebtCents,
-        };
-      }
-
-      let realized = acc.initialBalanceCents;
-      let projected = acc.initialBalanceCents;
-      for (const tx of allTransactions) {
-        const delta = txDeltaForCashAccount(tx, acc.id, hasLinkedRefund);
-        if (delta === 0) continue;
-        if (tx.status === "realized") {
-          realized += delta;
-          projected += delta;
-        } else if (tx.date <= monthEndIso) {
-          projected += delta;
-        }
-      }
-
-      return {
-        ...acc,
-        balanceCents: realized,
-        projectedBalanceCents: projected,
-      };
-    });
-
-    // 2. Helper para montar InvoiceCycle de um cartão em qualquer cycleKey
-    const buildCardCycle = (card: Account, targetCycleKey: string): InvoiceCycle => {
-      const closingDay = card.closingDay ?? 10;
-      const dueDay = card.dueDay ?? 17;
-      const dates = computeInvoiceCycleDates(targetCycleKey, closingDay, dueDay);
-      const bank = card.bankId ? bankById.get(card.bankId) : undefined;
-
-      const cycleTxs = allTransactions.filter(
-        (tx) =>
-          tx.accountId === card.id &&
-          (tx.kind === "expense" || tx.kind === "income") &&
-          computeInvoiceCycleKey(tx.date, closingDay) === targetCycleKey
-      );
-
-      let grossCharges = 0;
-      let credits = 0;
-      let legacyRefunded = 0;
-      for (const tx of cycleTxs) {
-        if (tx.kind === "expense") {
-          if (tx.refunded && !hasLinkedRefund.has(tx.id)) {
-            legacyRefunded += tx.amountCents;
-          } else {
-            grossCharges += tx.amountCents;
-          }
-        } else if (tx.kind === "income") {
-          credits += tx.amountCents;
-        }
-      }
-
-      const cyclePaymentTxs = allTransactions.filter(
-        (tx) =>
-          tx.kind === "transfer" &&
-          tx.transferSubtype === "invoice_payment" &&
-          tx.destinationAccountId === card.id &&
-          tx.invoiceCycleKey === targetCycleKey &&
-          tx.status === "realized"
-      );
-
-      const payments: InvoicePayment[] = cyclePaymentTxs.map((p) => ({
-        id: p.id,
-        cardId: card.id,
-        cycleKey: targetCycleKey,
-        sourceAccountId: p.accountId,
-        sourceAccountName: accNameById.get(p.accountId) ?? "Conta",
-        amountCents: p.amountCents,
-        date: p.date,
-        description: p.description,
-      }));
-
-      const paidCents = payments.reduce((s, p) => s + p.amountCents, 0);
-      const netBeforePayments = grossCharges - credits;
-      const totalCents = Math.max(0, netBeforePayments);
-      const refundedCents = credits + legacyRefunded;
-      const remainingCents = Math.max(0, totalCents - paidCents);
-      const creditBalanceCents = Math.max(0, credits + paidCents - grossCharges);
-
-      const storedStatus = stateByCardCycle.get(`${card.id}::${targetCycleKey}`);
-      let status: InvoiceStatus;
-      if (totalCents > 0 && paidCents >= totalCents) {
-        status = "paid";
-      } else if (storedStatus === "paid" && paidCents === 0) {
-        // Compatibilidade com estados marcados manualmente antes da migração
-        status = "paid";
-      } else if (totalCents === 0) {
-        status = "open";
-      } else {
-        status = resolveInvoiceStatus(storedStatus === "paid" ? undefined : storedStatus, dates.dueDate, todayIso);
-      }
-
-      const totalCardDebtCents = cardDebtById.get(card.id) ?? 0;
-      const limitCents = card.limitCents ?? 0;
-
-      return {
-        cardId: card.id,
-        cardName: card.name,
-        bankId: bank?.id ?? "",
-        bankName: bank?.name ?? "Banco",
-        bankSlug: bank?.slug ?? "custom",
-        last4: card.last4 ?? "0000",
-        cycleKey: targetCycleKey,
-        periodStart: dates.periodStart,
-        periodEnd: dates.periodEnd,
-        dueDate: dates.dueDate,
-        closingDay,
-        dueDay,
-        limitCents,
-        totalCents,
-        refundedCents,
-        paidCents,
-        remainingCents: status === "paid" ? 0 : remainingCents,
-        creditBalanceCents,
-        totalCardDebtCents,
-        availableLimitCents: limitCents - totalCardDebtCents,
-        status,
-        payments,
-        transactions: cycleTxs,
-      };
-    };
-
-    const cards = accounts.filter((a) => a.type === "card");
-    const invoices = cards.map((card) => buildCardCycle(card, cycleKey));
-
-    // 3. Faturas em aberto reais: soma TODOS os ciclos <= ciclo atual que não estão pagos (inclui atrasadas!)
-    let openInvoicesCents = 0;
-    for (const card of cards) {
-      const closingDay = card.closingDay ?? 10;
-      const seenCycles = new Set<string>([currentCycleKey]);
-      for (const tx of allTransactions) {
-        if (tx.accountId === card.id && (tx.kind === "expense" || tx.kind === "income")) {
-          const ck = computeInvoiceCycleKey(tx.date, closingDay);
-          if (ck <= currentCycleKey) seenCycles.add(ck);
-        }
-      }
-      for (const ck of seenCycles) {
-        const inv = buildCardCycle(card, ck);
-        if (inv.status !== "paid" && inv.remainingCents > 0) {
-          openInvoicesCents += inv.remainingCents;
-        }
-      }
-    }
-
-    // 4. Hierarquia patrimonial em 5 camadas + indicador auxiliar (ADR-0008)
-    const cashAccounts = accounts.filter((a) => a.type !== "card");
-    const liquidityCents = cashAccounts.reduce((s, a) => s + a.balanceCents, 0);
-    const projectedLiquidityCents = cashAccounts.reduce((s, a) => s + a.projectedBalanceCents, 0);
-    const reservesCents = reserves.reduce((s, r) => s + r.balanceCents, 0);
-    const investmentsCents = investments.reduce((s, i) => s + i.currentCents, 0);
-    const totalAssetsCents = liquidityCents + reservesCents + investmentsCents;
-    const liabilitiesCents = cards.reduce((s, c) => s + Math.max(0, c.totalDebtCents ?? 0), 0);
-    const netWorthCents = totalAssetsCents - liabilitiesCents;
-    const freeBalanceAfterInvoicesCents = liquidityCents - openInvoicesCents;
-
-    const patrimony: PatrimonySummary = {
-      liquidityCents,
-      projectedLiquidityCents,
-      reservesCents,
-      investmentsCents,
-      totalAssetsCents,
-      openInvoicesCents,
-      liabilitiesCents,
-      netWorthCents,
-      freeBalanceAfterInvoicesCents,
-    };
-
-    return {
-      banks,
-      accounts,
-      reserves,
-      investments,
-      allTransactions,
-      hasLinkedRefund,
-      invoices,
-      patrimony,
-      monthPrefix,
-      todayIso,
-    };
-  }
-
-  /**
-   * Valida invariante ADR-0003 (Carteira nunca negativa) e sincroniza accounts.balance_cents com o saldo derivado.
-   */
-  async function syncAccountBalances(exec: DbExecutor, bookId: string): Promise<Account[]> {
-    const state = await computeBookState(exec, bookId);
-    for (const acc of state.accounts) {
-      if (acc.type === "wallet" && acc.balanceCents < 0) {
-        throw new LedgerError("A Carteira (dinheiro vivo) não pode ficar com saldo negativo.", 400);
-      }
-      if (acc.type !== "card") {
-        await exec.run("UPDATE accounts SET balance_cents = $1 WHERE id = $2", [acc.balanceCents, acc.id]);
-      }
-    }
-    return state.accounts;
   }
 
   async function deleteBookTx(exec: DbExecutor, bookId: string): Promise<void> {
@@ -661,7 +95,10 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       await exec.run("DELETE FROM invoice_states WHERE card_id = $1", [c.id]);
     }
     for (const tbl of [
+      "open_finance_bills",
+      "open_finance_suppressed_recurrences",
       "open_finance_mappings",
+      "recurring_rules",
       "transactions",
       "reserves",
       "investments",
@@ -700,9 +137,11 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
     for (const acc of bankAccounts) {
       await exec.run("DELETE FROM open_finance_mappings WHERE book_id = $1 AND folio_account_id = $2", [bookId, acc.id]);
       if (acc.type === "card") {
+        await exec.run("DELETE FROM open_finance_bills WHERE book_id = $1 AND card_id = $2", [bookId, acc.id]);
         await exec.run("DELETE FROM invoice_states WHERE card_id = $1", [acc.id]);
         await exec.run("DELETE FROM transactions WHERE book_id = $1 AND destination_account_id = $2", [bookId, acc.id]);
       }
+      await exec.run("DELETE FROM recurring_rules WHERE book_id = $1 AND account_id = $2", [bookId, acc.id]);
       await exec.run("DELETE FROM transactions WHERE book_id = $1 AND account_id = $2", [bookId, acc.id]);
     }
     await exec.run("DELETE FROM investments WHERE book_id = $1 AND bank_id = $2", [bookId, bankId]);
@@ -727,9 +166,11 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
     }
     await exec.run("DELETE FROM open_finance_mappings WHERE book_id = $1 AND folio_account_id = $2", [bookId, accountId]);
     if (acc.type === "card") {
+      await exec.run("DELETE FROM open_finance_bills WHERE book_id = $1 AND card_id = $2", [bookId, accountId]);
       await exec.run("DELETE FROM invoice_states WHERE card_id = $1", [accountId]);
       await exec.run("DELETE FROM transactions WHERE book_id = $1 AND destination_account_id = $2", [bookId, accountId]);
     }
+    await exec.run("DELETE FROM recurring_rules WHERE book_id = $1 AND account_id = $2", [bookId, accountId]);
     await exec.run("DELETE FROM transactions WHERE book_id = $1 AND account_id = $2", [bookId, accountId]);
     await exec.run("DELETE FROM accounts WHERE book_id = $1 AND id = $2", [bookId, accountId]);
     await syncAccountBalances(exec, bookId);
@@ -890,17 +331,22 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
     async listTransactionsRange(userId: string, bookId: string, from?: string, to?: string): Promise<Transaction[]> {
       await assertBookOwner(db, userId, bookId);
       const todayIso = getTodayIso();
-      const rows =
+      const [rows, accRows] = await Promise.all([
         from && to
-          ? await db.query<Record<string, unknown>>(
+          ? db.query<Record<string, unknown>>(
               "SELECT * FROM transactions WHERE book_id = $1 AND date >= $2 AND date <= $3 ORDER BY date DESC, created_at DESC",
               [bookId, from, to]
             )
-          : await db.query<Record<string, unknown>>(
+          : db.query<Record<string, unknown>>(
               "SELECT * FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC",
               [bookId]
-            );
-      return rows.map((r) => mapTransaction(r, todayIso));
+            ),
+        db.query<{ id: string; type: Account["type"] }>("SELECT id, type FROM accounts WHERE book_id = $1", [bookId]),
+      ]);
+      const mapped = rows.map((r) => mapTransaction(r, todayIso));
+      const accTypes = new Map(accRows.map((a) => [String(a.id), a.type]));
+      const scopes = classifyInternalTransfers(mapped, accTypes);
+      return mapped.map((t) => ({ ...t, internalTransferScope: scopes.get(t.id) ?? "none" }));
     },
 
     async createInvestment(
@@ -1107,6 +553,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
         name: string;
         type: Account["type"];
         bankId?: string | null;
+        bankName?: string | null;
         balanceCents: number;
         last4?: string | null;
         limitCents?: number | null;
@@ -1119,12 +566,13 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       if (input.type === "wallet" && input.balanceCents < 0) {
         throw new LedgerError("Carteira não pode iniciar com saldo negativo.", 400);
       }
-      if (input.type !== "wallet" && input.bankId) {
-        await assertBankInBook(db, bookId, input.bankId);
-      }
+      const resolvedBank =
+        input.type !== "wallet" && (input.bankId || input.bankName)
+          ? await resolveBankByRef(db, bookId, { bankId: input.bankId, bankName: input.bankName })
+          : null;
       const id = newId("acc");
       const now = new Date().toISOString();
-      const bankId = input.type === "wallet" ? null : input.bankId ?? null;
+      const bankId = input.type === "wallet" ? null : resolvedBank?.id ?? null;
       const initialBalanceCents = input.type === "card" ? 0 : input.balanceCents;
       await db.run(
         `INSERT INTO accounts (id, book_id, bank_id, name, type, initial_balance_cents, balance_cents, last4, limit_cents, closing_day, due_day, agency_info, created_at)
@@ -1217,110 +665,24 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       });
     },
 
-    async resolveAccountByName(bookId: string, accountName: string, filterType?: Account["type"]): Promise<Account> {
-      const needle = accountName.trim();
-      if (!needle) {
-        throw new LedgerError("Informe o nome da conta ou cartão.", 400);
-      }
-      const typeClause = filterType ? " AND type = $3" : "";
-      const exactParams = filterType ? [bookId, needle, filterType] : [bookId, needle];
-      const exactRows = await db.query<Record<string, unknown>>(
-        `SELECT * FROM accounts WHERE book_id = $1 AND lower(name) = lower($2)${typeClause}`,
-        exactParams
-      );
-      if (exactRows.length === 1) {
-        return mapAccountRaw(exactRows[0]);
-      }
-
-      const partialParams = filterType ? [bookId, `%${needle}%`, filterType] : [bookId, `%${needle}%`];
-      const partialRows = await db.query<Record<string, unknown>>(
-        `SELECT * FROM accounts WHERE book_id = $1 AND lower(name) LIKE lower($2)${typeClause} ORDER BY name ASC`,
-        partialParams
-      );
-      if (partialRows.length === 0) {
-        throw new LedgerError(`Conta ou cartão '${needle}' não encontrado neste livro.`, 404);
-      }
-      if (partialRows.length > 1) {
-        const candidates = partialRows.map((r) => String(r.name));
-        throw new LedgerError(
-          `Nome de conta ambíguo ('${needle}'). Especifique exatamente um dos seguintes: ${candidates.join(", ")}.`,
-          400,
-          { ambiguous: true, candidates }
-        );
-      }
-      return mapAccountRaw(partialRows[0]);
-    },
-
-    async resolveBankByName(bookId: string, bankName: string): Promise<Bank> {
-      const needle = bankName.trim();
-      if (!needle) throw new LedgerError("Informe o nome do banco.", 400);
-      const exact = await db.query<Record<string, unknown>>(
-        "SELECT * FROM banks WHERE book_id = $1 AND lower(name) = lower($2)",
-        [bookId, needle]
-      );
-      if (exact.length === 1) return mapBank(exact[0]);
-      const partial = await db.query<Record<string, unknown>>(
-        "SELECT * FROM banks WHERE book_id = $1 AND lower(name) LIKE lower($2) ORDER BY name ASC",
-        [bookId, `%${needle}%`]
-      );
-      if (partial.length === 0) throw new LedgerError(`Banco '${needle}' não encontrado neste livro.`, 404);
-      if (partial.length > 1) {
-        const candidates = partial.map((r) => String(r.name));
-        throw new LedgerError(`Nome de banco ambíguo ('${needle}'): ${candidates.join(", ")}.`, 400, {
-          ambiguous: true,
-          candidates,
-        });
-      }
-      return mapBank(partial[0]);
-    },
-
-    async resolveReserveByName(bookId: string, reserveName: string): Promise<Reserve> {
-      const needle = reserveName.trim();
-      if (!needle) throw new LedgerError("Informe o nome da Reserva.", 400);
-      const exact = await db.query<Record<string, unknown>>(
-        "SELECT * FROM reserves WHERE book_id = $1 AND lower(name) = lower($2)",
-        [bookId, needle]
-      );
-      if (exact.length === 1) return mapReserve(exact[0]);
-      const partial = await db.query<Record<string, unknown>>(
-        "SELECT * FROM reserves WHERE book_id = $1 AND lower(name) LIKE lower($2) ORDER BY name ASC",
-        [bookId, `%${needle}%`]
-      );
-      if (partial.length === 0) throw new LedgerError(`Reserva '${needle}' não encontrada neste livro.`, 404);
-      if (partial.length > 1) {
-        const candidates = partial.map((r) => String(r.name));
-        throw new LedgerError(`Nome de Reserva ambíguo ('${needle}'): ${candidates.join(", ")}.`, 400, {
-          ambiguous: true,
-          candidates,
-        });
-      }
-      return mapReserve(partial[0]);
-    },
-
-    async resolveCategoryByName(bookId: string, categoryName?: string): Promise<string | null> {
-      if (!categoryName || !categoryName.trim()) return null;
-      const row = await db.get<{ id: string }>(
-        "SELECT id FROM categories WHERE book_id = $1 AND lower(name) LIKE lower($2) LIMIT 1",
-        [bookId, `%${categoryName.trim()}%`]
-      );
-      return row?.id ?? null;
-    },
-
     async createTransaction(
       userId: string,
       bookId: string,
       input: {
-        accountId: string;
+        accountId?: string;
+        accountName?: string;
         kind: "income" | "expense";
         description: string;
         amountCents: number;
         date: string;
         categoryId?: string | null;
+        categoryName?: string | null;
         tags?: string[];
         isPix?: boolean;
         installments?: number;
         recurring?: boolean;
         status?: TransactionStatus;
+        competenceOffsetMonths?: number | null;
       },
       actor: Actor = { kind: "human" }
     ): Promise<{ transaction: Transaction; createdCount: number; logId?: string; summary?: string }> {
@@ -1334,13 +696,21 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
 
       const out = await db.withTransaction(async (tx) => {
         const book = await assertBookOwner(tx, userId, bookId);
-        const acc = await assertAccountInBook(tx, bookId, input.accountId);
-        if (input.categoryId) {
-          await assertCategoryInBook(tx, bookId, input.categoryId);
-        }
+        const acc = await resolveAccountByRef(tx, bookId, {
+          accountId: input.accountId,
+          accountName: input.accountName,
+        });
+        const resolvedCategoryId = await resolveCategoryByRef(tx, bookId, {
+          categoryId: input.categoryId,
+          categoryName: input.categoryName,
+        });
 
         const created: Transaction[] = [];
         const source: TransactionSource = isAi ? "ai" : "manual";
+        const cardClosingDay = acc.type === "card" ? acc.closingDay ?? 10 : null;
+        const resolveCycleKey = (dt: string): string | null =>
+          cardClosingDay != null ? computeInvoiceCycleKey(dt, cardClosingDay) : null;
+        const compOffset = input.competenceOffsetMonths ?? null;
 
         const resolveInsertStatus = (dt: string): { status: TransactionStatus; manual: number } => {
           if (input.status) {
@@ -1356,25 +726,28 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
             const id = newId("tx");
             const dt = addMonthsIso(input.date, i - 1);
             const st = resolveInsertStatus(dt);
+            const cyc = resolveCycleKey(dt);
             await tx.run(
-              `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, amount_cents, date, category_id, tags_json, is_pix, installment_group_id, installment_number, installment_total, source, created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+              `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, amount_cents, date, category_id, tags_json, is_pix, installment_group_id, installment_number, installment_total, competence_offset_months, source, created_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
               [
                 id,
                 bookId,
-                input.accountId,
+                acc.id,
+                cyc,
                 input.kind,
                 st.status,
                 st.manual,
                 input.description,
                 perPart,
                 dt,
-                input.categoryId ?? null,
+                resolvedCategoryId,
                 JSON.stringify(tags),
                 isPix ? 1 : 0,
                 groupId,
                 i,
                 installments,
+                compOffset,
                 source,
                 now,
               ]
@@ -1388,24 +761,27 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
             const id = newId("tx");
             const dt = addMonthsIso(input.date, i);
             const st = resolveInsertStatus(dt);
+            const cyc = resolveCycleKey(dt);
             await tx.run(
-              `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, amount_cents, date, category_id, tags_json, is_pix, recurrence_group_id, recurrence_active, source, created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+              `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, amount_cents, date, category_id, tags_json, is_pix, recurrence_group_id, recurrence_active, competence_offset_months, source, created_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
               [
                 id,
                 bookId,
-                input.accountId,
+                acc.id,
+                cyc,
                 input.kind,
                 st.status,
                 st.manual,
                 input.description,
                 input.amountCents,
                 dt,
-                input.categoryId ?? null,
+                resolvedCategoryId,
                 JSON.stringify(tags),
                 isPix ? 1 : 0,
                 recGroup,
                 1,
+                compOffset,
                 source,
                 now,
               ]
@@ -1416,24 +792,27 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
         } else {
           const id = newId("tx");
           const st = resolveInsertStatus(input.date);
+          const cyc = resolveCycleKey(input.date);
           await tx.run(
-            `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, amount_cents, date, category_id, tags_json, is_pix, ai_created, ai_modified_at, user_corrected, source, created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$15,$16)`,
+            `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, amount_cents, date, category_id, tags_json, is_pix, ai_created, ai_modified_at, user_corrected, competence_offset_months, source, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,0,$16,$17,$18)`,
             [
               id,
               bookId,
-              input.accountId,
+              acc.id,
+              cyc,
               input.kind,
               st.status,
               st.manual,
               input.description,
               input.amountCents,
               input.date,
-              input.categoryId ?? null,
+              resolvedCategoryId,
               JSON.stringify(tags),
               isPix ? 1 : 0,
               isAi ? 1 : 0,
               isAi ? now : null,
+              compOffset,
               source,
               now,
             ]
@@ -1628,6 +1007,38 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       }
 
       return { transaction: out.transaction, logId: out.logId, summary: out.summary };
+    },
+
+    async setTransactionInternalTransfer(
+      userId: string,
+      bookId: string,
+      txId: string,
+      override: InternalTransferOverride | null
+    ): Promise<{ transaction: Transaction }> {
+      await db.withTransaction(async (tx) => {
+        await assertBookOwner(tx, userId, bookId);
+        const row = await tx.get<Record<string, unknown>>(
+          `SELECT t.id, t.kind, a.type as account_type
+           FROM transactions t
+           JOIN accounts a ON a.id = t.account_id
+           WHERE t.id = $1 AND t.book_id = $2`,
+          [txId, bookId]
+        );
+        if (!row) throw new LedgerError("Lançamento não encontrado neste livro.", 404);
+        if (String(row.kind) === "transfer") {
+          throw new LedgerError("Transferências manuais já são tratadas como transferências.", 400);
+        }
+        if (String(row.account_type) === "card") {
+          throw new LedgerError("Compras no cartão não podem ser marcadas como transferência interna.", 400);
+        }
+        // ADR-0009: permite reclassificar lançamento Open Finance preservando valor, data e descrição imutáveis
+        await tx.run("UPDATE transactions SET internal_transfer_override = $1 WHERE id = $2", [override, txId]);
+      });
+
+      const state = await computeBookState(db, bookId);
+      const updated = state.allTransactions.find((t) => t.id === txId);
+      if (!updated) throw new LedgerError("Lançamento não encontrado neste livro.", 404);
+      return { transaction: updated };
     },
 
     async setTransactionStatus(
@@ -1837,16 +1248,16 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
 
     /**
      * Estorno real como lançamento de crédito vinculado (Q7 + ADR-0002 + ADR-0008).
-     * Funciona em Cartão (abate fatura/limite, permite parcial, outro ciclo e saldo positivo)
-     * e em Conta Corrente/Carteira (Pix/MED devolvendo saldo).
+     * Com `toggleIfAlreadyRefunded: true` (atalho 1 clique no app) e sem valor/data parciais,
+     * desfaz os créditos de estorno quando o lançamento já está estornado.
      */
     async refundTransaction(
       userId: string,
       bookId: string,
       txId: string,
-      input?: { amountCents?: number; date?: string; description?: string },
+      input?: { amountCents?: number; date?: string; description?: string; toggleIfAlreadyRefunded?: boolean },
       actor: Actor = { kind: "human" }
-    ): Promise<{ original: Transaction; refundTransaction: Transaction; logId?: string; summary?: string }> {
+    ): Promise<{ original: Transaction; refundTransaction?: Transaction; logId?: string; summary?: string }> {
       const isAi = actor.kind === "ai";
       const now = new Date().toISOString();
       const todayIso = getTodayIso();
@@ -1863,6 +1274,27 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
         if (orig.source === "open_finance") {
           throw new LedgerError("Lançamentos importados do Open Finance são imutáveis (ADR-0007).", 403);
         }
+
+        if (
+          !isAi &&
+          input?.toggleIfAlreadyRefunded &&
+          orig.refunded &&
+          input.amountCents === undefined &&
+          input.date === undefined
+        ) {
+          await tx.run("DELETE FROM transactions WHERE refund_of_tx_id = $1 AND book_id = $2", [txId, bookId]);
+          await tx.run("UPDATE transactions SET refunded = 0, user_corrected = 1 WHERE id = $1", [txId]);
+          await syncAccountBalances(tx, bookId);
+          const restored = await tx.get<Record<string, unknown>>("SELECT * FROM transactions WHERE id = $1", [txId]);
+          return {
+            original: mapTransaction(restored!, todayIso),
+            refundTransaction: undefined as Transaction | undefined,
+            logId: undefined as string | undefined,
+            summary: undefined as string | undefined,
+            bookId: book.id,
+          };
+        }
+
         if (orig.kind !== "expense") {
           throw new LedgerError("Apenas lançamentos de despesa podem receber estorno.", 400);
         }
@@ -1953,14 +1385,14 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
 
         return {
           original: mapTransaction(origUpdated!, todayIso),
-          refundTransaction: mapTransaction(refundRow!, todayIso),
+          refundTransaction: mapTransaction(refundRow!, todayIso) as Transaction | undefined,
           logId,
           summary,
           bookId: book.id,
         };
       });
 
-      if (isAi && out.summary) {
+      if (isAi && out.summary && out.refundTransaction) {
         eventBus.emit({
           type: "ai_transaction_changed",
           userId,
@@ -1980,43 +1412,6 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       };
     },
 
-    /**
-     * Atalho 1 clique para estorno total ou remoção de estorno no app (usa lançamento de crédito vinculado).
-     */
-    async toggleRefund(
-      userId: string,
-      bookId: string,
-      txId: string,
-      opts?: { amountCents?: number; date?: string }
-    ): Promise<{ transaction: Transaction; refundTransaction?: Transaction }> {
-      const todayIso = getTodayIso();
-      const row = await db.get<Record<string, unknown>>(
-        "SELECT * FROM transactions WHERE id = $1 AND book_id = $2",
-        [txId, bookId]
-      );
-      if (!row) throw new LedgerError("Lançamento não encontrado.", 404);
-      const existing = mapTransaction(row, todayIso);
-      if (existing.source === "open_finance") {
-        throw new LedgerError("Lançamentos importados do Open Finance são imutáveis (ADR-0007).", 403);
-      }
-
-      // Se passou valor/data específicos OU ainda não está estornado -> cria lançamento de crédito vinculado
-      if (opts?.amountCents !== undefined || opts?.date !== undefined || !existing.refunded) {
-        const res = await this.refundTransaction(userId, bookId, txId, opts, { kind: "human" });
-        return { transaction: res.original, refundTransaction: res.refundTransaction };
-      }
-
-      // Restaurar: remove créditos de estorno vinculados e volta refunded = 0
-      return db.withTransaction(async (tx) => {
-        await assertBookOwner(tx, userId, bookId);
-        await tx.run("DELETE FROM transactions WHERE refund_of_tx_id = $1 AND book_id = $2", [txId, bookId]);
-        await tx.run("UPDATE transactions SET refunded = 0, user_corrected = 1 WHERE id = $1", [txId]);
-        await syncAccountBalances(tx, bookId);
-        const updated = await tx.get<Record<string, unknown>>("SELECT * FROM transactions WHERE id = $1", [txId]);
-        return { transaction: mapTransaction(updated!, todayIso) };
-      });
-    },
-
     async settleInstallments(userId: string, bookId: string, groupId: string): Promise<void> {
       await db.withTransaction(async (tx) => {
         await assertBookOwner(tx, userId, bookId);
@@ -2033,14 +1428,23 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       await db.withTransaction(async (tx) => {
         await assertBookOwner(tx, userId, bookId);
         const today = getTodayIso();
+        const now = new Date().toISOString();
         await tx.run(
           "UPDATE transactions SET recurrence_active = 0 WHERE book_id = $1 AND recurrence_group_id = $2",
           [bookId, groupId]
         );
         await tx.run(
-          "DELETE FROM transactions WHERE book_id = $1 AND recurrence_group_id = $2 AND date > $3",
+          "DELETE FROM transactions WHERE book_id = $1 AND recurrence_group_id = $2 AND (date > $3 OR (external_id LIKE 'pluggy_rec:%' AND status = 'pending'))",
           [bookId, groupId, today]
         );
+        if (groupId.startsWith("rec_of:")) {
+          await tx.run(
+            `INSERT INTO open_finance_suppressed_recurrences (book_id, recurrence_group_id, suppressed_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT(book_id, recurrence_group_id) DO UPDATE SET suppressed_at = excluded.suppressed_at`,
+            [bookId, groupId, now]
+          );
+        }
         await syncAccountBalances(tx, bookId);
       });
     },
@@ -2128,10 +1532,429 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       });
     },
 
-    async getInvoices(userId: string, bookId: string, cycleKey: string): Promise<InvoiceCycle[]> {
+    async getInvoices(
+      userId: string,
+      bookId: string,
+      cycleOrOpts: string | { paymentMonth?: string; competenceMonth?: string; cycle?: string }
+    ): Promise<InvoiceCycle[]> {
       await assertBookOwner(db, userId, bookId);
-      const state = await computeBookState(db, bookId, { cycleKey });
-      return state.invoices;
+      if (typeof cycleOrOpts === "string") {
+        const state = await computeBookState(db, bookId, { cycleKey: cycleOrOpts });
+        return state.invoices;
+      }
+      if (cycleOrOpts.cycle) {
+        const state = await computeBookState(db, bookId, { cycleKey: cycleOrOpts.cycle });
+        return state.invoices;
+      }
+      const targetYm = cycleOrOpts.paymentMonth ?? cycleOrOpts.competenceMonth ?? getTodayIso().slice(0, 7);
+      const filterBy: "paymentMonth" | "competenceMonth" = cycleOrOpts.competenceMonth
+        ? "competenceMonth"
+        : "paymentMonth";
+      const [yStr, mStr] = targetYm.split("-");
+      const state = await computeBookState(db, bookId, {
+        year: Number(yStr),
+        month: Number(mStr),
+        cycleKey: targetYm,
+        expandUntilYm: shiftYearMonth(targetYm, 1),
+      });
+
+      const candidateOffsets = [-1, 0, 1];
+      return state.cards.map((card) => {
+        for (const off of candidateOffsets) {
+          const ck = shiftYearMonth(targetYm, off);
+          const inv = state.buildCardCycle(card, ck);
+          if (inv[filterBy] === targetYm) return inv;
+        }
+        return state.buildCardCycle(card, targetYm);
+      });
+    },
+
+    /**
+     * Visão de Competência de um mês YYYY-MM:
+     * - Receitas alocadas pelo competenceOffsetMonths (auto-detectando -1 para salário nos dias 1-10)
+     * - Despesas à vista em conta corrente / carteira do mês
+     * - Faturas de cartão cujo competenceMonth (ponto médio [periodStart, periodEnd]) == YYYY-MM
+     */
+    async getCompetenceOverview(userId: string, bookId: string, year: number, month: number) {
+      const book = await assertBookOwner(db, userId, bookId);
+      const targetYm = `${year}-${String(month).padStart(2, "0")}`;
+      const [state, categoriesR] = await Promise.all([
+        computeBookState(db, bookId, {
+          year,
+          month,
+          cycleKey: targetYm,
+          expandUntilYm: shiftYearMonth(targetYm, 2),
+        }),
+        db.query<Record<string, unknown>>("SELECT * FROM categories WHERE book_id = $1 ORDER BY name ASC", [bookId]),
+      ]);
+
+      const categories: Category[] = categoriesR.map((c) => ({
+        id: String(c.id),
+        bookId: String(c.book_id),
+        name: String(c.name),
+        color: String(c.color),
+        icon: String(c.icon),
+      }));
+      const accountTypeById = new Map(state.accounts.map((a) => [a.id, a.type]));
+
+      const invoices = state.cards.map((card) => {
+        for (const off of [-1, 0, 1]) {
+          const inv = state.buildCardCycle(card, shiftYearMonth(targetYm, off));
+          if (inv.competenceMonth === targetYm) return inv;
+        }
+        return state.buildCardCycle(card, targetYm);
+      });
+
+      const activeTxs = state.allTransactions.filter((t) => !isTransactionNeutralizedInView(t, "all"));
+
+      const competenceIncomes = activeTxs.filter((t) => {
+        if (t.kind !== "income" || t.refundOfTransactionId) return false;
+        if (accountTypeById.get(t.accountId) === "card") return false;
+        const offset = resolveIncomeCompetenceOffset(t);
+        const compYm = shiftYearMonth(t.date.slice(0, 7), offset);
+        return compYm === targetYm;
+      });
+
+      const checkingExpenses = activeTxs.filter((t) => {
+        if (accountTypeById.get(t.accountId) === "card") return false;
+        if (!t.date.startsWith(targetYm)) return false;
+        if (t.kind === "expense") {
+          return !(t.refunded && !state.hasLinkedRefund.has(t.id));
+        }
+        return t.kind === "income" && Boolean(t.refundOfTransactionId);
+      });
+
+      const incomeCents = competenceIncomes.reduce((s, t) => s + t.amountCents, 0);
+      const checkingExpensesCents = Math.max(
+        0,
+        checkingExpenses.reduce((s, t) => s + (t.kind === "expense" ? t.amountCents : -t.amountCents), 0)
+      );
+      const cardInvoicesOfficialCents = invoices.reduce((s, inv) => s + inv.officialTotalCents, 0);
+      const cardInvoicesManualForecastCents = invoices.reduce((s, inv) => s + inv.manualForecastCents, 0);
+      const cardInvoicesProjectedCents = invoices.reduce((s, inv) => s + inv.projectedTotalCents, 0);
+
+      const totalExpensesOfficialCents = checkingExpensesCents + cardInvoicesOfficialCents;
+      const totalExpensesProjectedCents = checkingExpensesCents + cardInvoicesProjectedCents;
+      const netProjectedCents = incomeCents - totalExpensesProjectedCents;
+
+      const transactions = [
+        ...competenceIncomes,
+        ...checkingExpenses,
+        ...invoices.flatMap((inv) => inv.transactions),
+      ].sort((a, b) => b.date.localeCompare(a.date));
+
+      return {
+        book,
+        year,
+        month,
+        competenceMonth: targetYm,
+        incomeCents,
+        checkingExpensesCents,
+        cardInvoicesOfficialCents,
+        cardInvoicesManualForecastCents,
+        cardInvoicesProjectedCents,
+        totalExpensesOfficialCents,
+        totalExpensesProjectedCents,
+        netProjectedCents,
+        patrimony: state.patrimony,
+        accounts: state.accounts,
+        reserves: state.reserves,
+        invoices,
+        categories,
+        transactions,
+      };
+    },
+
+    /**
+     * Projeção de Fluxo de Caixa (Caixa — paymentMonth) mês a mês, 100% calculada no servidor.
+     */
+    async getCashFlowProjection(
+      userId: string,
+      bookId: string,
+      opts?: { startMonth?: string; months?: number }
+    ): Promise<CashFlowProjection> {
+      const book = await assertBookOwner(db, userId, bookId);
+      const todayIso = getTodayIso();
+      const currentYm = todayIso.slice(0, 7);
+      const startMonth = opts?.startMonth ?? shiftYearMonth(currentYm, 1);
+      const monthCount = Math.min(24, Math.max(1, Math.trunc(opts?.months ?? 6)));
+      const endMonth = shiftYearMonth(startMonth, monthCount - 1);
+
+      const [curY, curM] = currentYm.split("-").map(Number);
+      const state = await computeBookState(db, bookId, {
+        year: curY,
+        month: curM,
+        cycleKey: currentYm,
+        todayIso,
+        expandUntilYm: shiftYearMonth(endMonth, 2),
+      });
+
+      const accountTypeById = new Map(state.accounts.map((a) => [a.id, a.type]));
+      const activeTxs = state.allTransactions.filter((t) => !isTransactionNeutralizedInView(t, "all"));
+
+      // Saldo inicial de caixa no início de startMonth:
+      // Se startMonth > currentYm, parte da liquidez projetada ao fim do mês atual (ou acumula meses intermediários).
+      // Se startMonth == currentYm, parte da liquidez atual (efetivada) + pendentes anteriores.
+      let runningBalanceCents = state.patrimony.projectedLiquidityCents;
+      if (startMonth <= currentYm) {
+        runningBalanceCents = state.patrimony.liquidityCents;
+      }
+
+      const buildMonthCashFlow = (ym: string, startingBalanceCents: number): CashFlowProjectionMonth => {
+        const isCurrent = ym === currentYm;
+
+        const monthInvoices: CashFlowProjectionInvoice[] = state.cards.map((card) => {
+          let chosen = state.buildCardCycle(card, ym);
+          for (const off of [-1, 0, 1]) {
+            const inv = state.buildCardCycle(card, shiftYearMonth(ym, off));
+            if (inv.paymentMonth === ym) {
+              chosen = inv;
+              break;
+            }
+          }
+          // Se a fatura já foi paga no mês atual, não entra novamente como saída pendente de caixa
+          const isAlreadyPaid = isCurrent && chosen.status === "paid";
+          const officialTotalCents = isAlreadyPaid ? 0 : chosen.status === "paid" ? 0 : Math.max(0, chosen.officialTotalCents - chosen.paidCents);
+          const manualForecastCents = isAlreadyPaid ? 0 : chosen.manualForecastCents;
+          const projectedTotalCents = officialTotalCents + manualForecastCents;
+          return {
+            cardId: chosen.cardId,
+            cardName: chosen.cardName,
+            cycleKey: chosen.cycleKey,
+            paymentMonth: chosen.paymentMonth,
+            competenceMonth: chosen.competenceMonth,
+            closingDate: chosen.periodEnd,
+            dueDate: chosen.dueDate,
+            status: chosen.status,
+            officialTotalCents,
+            unlistedOpenFinanceCents: chosen.unlistedOpenFinanceCents,
+            manualForecastCents,
+            projectedTotalCents,
+          };
+        });
+
+        const cashMonthTxs = activeTxs.filter((t) => {
+          if (accountTypeById.get(t.accountId) === "card") return false;
+          if (!t.date.startsWith(ym)) return false;
+          // No mês atual, só conta pendentes (efetivados já estão refletidos em liquidityCents)
+          if (isCurrent && t.status === "realized") return false;
+          return true;
+        });
+
+        const incomeCents = cashMonthTxs
+          .filter((t) => t.kind === "income" && !t.refundOfTransactionId)
+          .reduce((s, t) => s + t.amountCents, 0);
+
+        const checkingExpensesCents = Math.max(
+          0,
+          cashMonthTxs.reduce((s, t) => {
+            if (t.kind === "expense") {
+              if (t.refunded && !state.hasLinkedRefund.has(t.id)) return s;
+              return s + t.amountCents;
+            }
+            if (t.kind === "income" && t.refundOfTransactionId) {
+              return s - t.amountCents;
+            }
+            return s;
+          }, 0)
+        );
+
+        const invoicesOfficialCents = monthInvoices.reduce((s, i) => s + i.officialTotalCents, 0);
+        const invoicesManualForecastCents = monthInvoices.reduce((s, i) => s + i.manualForecastCents, 0);
+        const invoicesProjectedCents = monthInvoices.reduce((s, i) => s + i.projectedTotalCents, 0);
+        const totalExpensesCents = invoicesProjectedCents + checkingExpensesCents;
+        const netCents = incomeCents - totalExpensesCents;
+        const endingBalanceCents = startingBalanceCents + netCents;
+
+        return {
+          month: ym,
+          startingBalanceCents,
+          incomeCents,
+          invoicesOfficialCents,
+          invoicesManualForecastCents,
+          invoicesProjectedCents,
+          checkingExpensesCents,
+          totalExpensesCents,
+          netCents,
+          endingBalanceCents,
+          invoices: monthInvoices,
+        };
+      };
+
+      // Se startMonth > currentYm + 1, avança o saldo pelos meses intermediários
+      if (startMonth > shiftYearMonth(currentYm, 1)) {
+        let mid = shiftYearMonth(currentYm, 1);
+        for (let g = 0; g < 24 && mid < startMonth; g++) {
+          runningBalanceCents = buildMonthCashFlow(mid, runningBalanceCents).endingBalanceCents;
+          mid = shiftYearMonth(mid, 1);
+        }
+      }
+
+      const months: CashFlowProjectionMonth[] = [];
+      let ymCursor = startMonth;
+      for (let i = 0; i < monthCount; i++) {
+        const entry = buildMonthCashFlow(ymCursor, runningBalanceCents);
+        months.push(entry);
+        runningBalanceCents = entry.endingBalanceCents;
+        ymCursor = shiftYearMonth(ymCursor, 1);
+      }
+
+      let lowestMonth: { month: string; endingBalanceCents: number } | null = null;
+      let highestMonth: { month: string; endingBalanceCents: number } | null = null;
+      for (const m of months) {
+        if (!lowestMonth || m.endingBalanceCents < lowestMonth.endingBalanceCents) {
+          lowestMonth = { month: m.month, endingBalanceCents: m.endingBalanceCents };
+        }
+        if (!highestMonth || m.endingBalanceCents > highestMonth.endingBalanceCents) {
+          highestMonth = { month: m.month, endingBalanceCents: m.endingBalanceCents };
+        }
+      }
+
+      return {
+        book: { id: book.id, name: book.name },
+        startMonth,
+        months,
+        lowestMonth,
+        highestMonth,
+        finalEndingBalanceCents: months.length > 0 ? months[months.length - 1].endingBalanceCents : runningBalanceCents,
+      };
+    },
+
+    async listRecurringRules(userId: string, bookId: string): Promise<RecurringRule[]> {
+      await assertBookOwner(db, userId, bookId);
+      const rows = await db.query<Record<string, unknown>>(
+        "SELECT * FROM recurring_rules WHERE book_id = $1 AND active = 1 ORDER BY created_at ASC",
+        [bookId]
+      );
+      return rows.map(mapRecurringRule);
+    },
+
+    async createRecurringRule(
+      userId: string,
+      bookId: string,
+      input: {
+        accountId?: string;
+        accountName?: string;
+        kind: "income" | "expense";
+        description: string;
+        amountCents: number;
+        dayOfMonth: number;
+        startDate: string;
+        endDate?: string | null;
+        categoryId?: string | null;
+        categoryName?: string | null;
+        tags?: string[];
+        isPix?: boolean;
+        competenceOffsetMonths?: number;
+      },
+      actor: Actor = { kind: "human" }
+    ): Promise<{ rule: RecurringRule; summary: string }> {
+      const now = new Date().toISOString();
+      const source: TransactionSource = actor.kind === "ai" ? "ai" : "manual";
+      const out = await db.withTransaction(async (tx) => {
+        const book = await assertBookOwner(tx, userId, bookId);
+        const acc = await resolveAccountByRef(tx, bookId, {
+          accountId: input.accountId,
+          accountName: input.accountName,
+        });
+        const resolvedCategoryId = await resolveCategoryByRef(tx, bookId, {
+          categoryId: input.categoryId,
+          categoryName: input.categoryName,
+        });
+        const id = newId("rrule");
+        const compOffset =
+          input.competenceOffsetMonths !== undefined
+            ? input.competenceOffsetMonths
+            : resolveIncomeCompetenceOffset({
+                kind: input.kind,
+                date: input.startDate,
+                description: input.description,
+              });
+        await tx.run(
+          `INSERT INTO recurring_rules (
+             id, book_id, account_id, kind, description, amount_cents, day_of_month,
+             start_date, end_date, category_id, tags_json, is_pix, competence_offset_months,
+             active, source, created_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,1,$14,$15)`,
+          [
+            id,
+            bookId,
+            acc.id,
+            input.kind,
+            input.description,
+            input.amountCents,
+            Math.min(31, Math.max(1, Math.trunc(input.dayOfMonth))),
+            input.startDate.slice(0, 10),
+            input.endDate ? input.endDate.slice(0, 10) : null,
+            resolvedCategoryId,
+            JSON.stringify(input.tags ?? []),
+            input.isPix ? 1 : 0,
+            compOffset,
+            source,
+            now,
+          ]
+        );
+        const row = await tx.get<Record<string, unknown>>("SELECT * FROM recurring_rules WHERE id = $1", [id]);
+        const rule = mapRecurringRule(row!);
+        const summary = `Criou recorrência '${rule.description}' (${rule.kind === "income" ? "+" : "-"} R$ ${formatBRLShort(rule.amountCents)} dia ${rule.dayOfMonth}) em ${acc.name}`;
+        if (actor.kind === "ai") {
+          await tx.run(
+            `INSERT INTO ai_logs (id, user_id, book_id, book_name, tool_name, summary, entity_type, entity_id, snapshot_json, undone, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,'recurring_rule',$7,$8,0,$9)`,
+            [
+              newId("ailog"),
+              userId,
+              bookId,
+              book.name,
+              actor.toolName ?? "criar_recorrencia",
+              summary,
+              rule.id,
+              JSON.stringify({ action: "create_recurring_rule", rule }),
+              now,
+            ]
+          );
+        }
+        return { rule, summary };
+      });
+      return out;
+    },
+
+    async deleteRecurringRule(
+      userId: string,
+      bookId: string,
+      ruleId: string,
+      actor: Actor = { kind: "human" }
+    ): Promise<{ summary: string }> {
+      const now = new Date().toISOString();
+      return db.withTransaction(async (tx) => {
+        const book = await assertBookOwner(tx, userId, bookId);
+        const row = await tx.get<Record<string, unknown>>(
+          "SELECT * FROM recurring_rules WHERE id = $1 AND book_id = $2",
+          [ruleId, bookId]
+        );
+        if (!row) throw new LedgerError("Recorrência não encontrada.", 404);
+        const rule = mapRecurringRule(row);
+        await tx.run("UPDATE recurring_rules SET active = 0 WHERE id = $1", [ruleId]);
+        const summary = `Encerrou recorrência '${rule.description}' no livro ${book.name}`;
+        if (actor.kind === "ai") {
+          await tx.run(
+            `INSERT INTO ai_logs (id, user_id, book_id, book_name, tool_name, summary, entity_type, entity_id, snapshot_json, undone, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,'recurring_rule',$7,$8,0,$9)`,
+            [
+              newId("ailog"),
+              userId,
+              bookId,
+              book.name,
+              actor.toolName ?? "apagar_recorrencia",
+              summary,
+              rule.id,
+              JSON.stringify({ action: "delete_recurring_rule", rule }),
+              now,
+            ]
+          );
+        }
+        return { summary };
+      });
     },
 
     /**
@@ -2142,9 +1965,11 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       userId: string,
       bookId: string,
       input: {
-        cardId: string;
+        cardId?: string;
+        cardName?: string;
         cycleKey: string;
         sourceAccountId?: string;
+        sourceAccountName?: string;
         amountCents?: number;
         date?: string;
       },
@@ -2155,11 +1980,19 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
 
       const out = await db.withTransaction(async (tx) => {
         const book = await assertBookOwner(tx, userId, bookId);
-        const card = await assertAccountInBook(tx, bookId, input.cardId);
-        if (card.type !== "card") throw new LedgerError("A conta informada não é um Cartão.", 400);
+        const card = await resolveAccountByRef(tx, bookId, {
+          accountId: input.cardId,
+          accountName: input.cardName,
+          filterType: "card",
+        });
 
-        let sourceId = input.sourceAccountId;
-        if (!sourceId) {
+        let sourceAcc: Account;
+        if (input.sourceAccountId || input.sourceAccountName) {
+          sourceAcc = await resolveAccountByRef(tx, bookId, {
+            accountId: input.sourceAccountId,
+            accountName: input.sourceAccountName,
+          });
+        } else {
           const sameBankCc = card.bankId
             ? await tx.get<{ id: string }>(
                 "SELECT id FROM accounts WHERE book_id = $1 AND bank_id = $2 AND type = 'checking' ORDER BY created_at ASC LIMIT 1",
@@ -2173,9 +2006,8 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
               [bookId]
             ));
           if (!anyCc) throw new LedgerError("Nenhuma Conta corrente ou Carteira disponível para pagar a fatura.", 400);
-          sourceId = anyCc.id;
+          sourceAcc = await assertAccountInBook(tx, bookId, anyCc.id);
         }
-        const sourceAcc = await assertAccountInBook(tx, bookId, sourceId);
         if (sourceAcc.type === "card") {
           throw new LedgerError("Escolha uma Conta corrente ou Carteira para pagar a fatura.", 400);
         }
@@ -2380,7 +2212,8 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       bookId: string,
       input: {
         name: string;
-        checkingAccountId: string;
+        checkingAccountId?: string;
+        checkingAccountName?: string;
         goalCents: number;
         goalDate?: string | null;
         cdiAnnualPct: number;
@@ -2388,17 +2221,17 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       }
     ): Promise<Reserve> {
       await assertBookOwner(db, userId, bookId);
-      const checking = await db.get<{ id: string }>(
-        "SELECT id FROM accounts WHERE id = $1 AND book_id = $2 AND type = 'checking'",
-        [input.checkingAccountId, bookId]
-      );
-      if (!checking) throw new LedgerError("Conta corrente não encontrada neste livro.", 404);
+      const checking = await resolveAccountByRef(db, bookId, {
+        accountId: input.checkingAccountId,
+        accountName: input.checkingAccountName,
+        filterType: "checking",
+      });
       const id = newId("res");
       const now = new Date().toISOString();
       await db.run(
         `INSERT INTO reserves (id, book_id, checking_account_id, name, balance_cents, yield_gain_cents, goal_cents, goal_date, cdi_annual_pct, mode, created_at)
          VALUES ($1,$2,$3,$4,0,0,$5,$6,$7,$8,$9)`,
-        [id, bookId, input.checkingAccountId, input.name, input.goalCents, input.goalDate ?? null, input.cdiAnnualPct, input.mode, now]
+        [id, bookId, checking.id, input.name, input.goalCents, input.goalDate ?? null, input.cdiAnnualPct, input.mode, now]
       );
       const row = await db.get<Record<string, unknown>>("SELECT * FROM reserves WHERE id = $1", [id]);
       return mapReserve(row!);
@@ -2477,17 +2310,12 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
     async moveReserve(
       userId: string,
       bookId: string,
-      reserveId: string,
+      reserveIdOrName: string,
       input: { action: "aporte" | "resgate"; amountCents: number; date?: string }
     ): Promise<{ reserve: Reserve; transactionId: string }> {
       return db.withTransaction(async (tx) => {
         await assertBookOwner(tx, userId, bookId);
-        const resRow = await tx.get<Record<string, unknown>>(
-          "SELECT * FROM reserves WHERE id = $1 AND book_id = $2",
-          [reserveId, bookId]
-        );
-        if (!resRow) throw new LedgerError("Reserva não encontrada.", 404);
-        const res = mapReserve(resRow);
+        const res = await resolveReserveByRef(tx, bookId, reserveIdOrName);
         await assertAccountInBook(tx, bookId, res.checkingAccountId);
 
         if (input.action === "resgate" && input.amountCents > res.balanceCents) {
@@ -2496,7 +2324,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
 
         const nextReserveBal =
           input.action === "aporte" ? res.balanceCents + input.amountCents : res.balanceCents - input.amountCents;
-        await tx.run("UPDATE reserves SET balance_cents = $1 WHERE id = $2", [nextReserveBal, reserveId]);
+        await tx.run("UPDATE reserves SET balance_cents = $1 WHERE id = $2", [nextReserveBal, res.id]);
 
         const txId = newId("tx");
         const dt = input.date || getTodayIso();
@@ -2509,7 +2337,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
             txId,
             bookId,
             res.checkingAccountId,
-            reserveId,
+            res.id,
             input.action,
             status,
             `${input.action === "aporte" ? "Aporte" : "Resgate"} · ${res.name}`,
@@ -2519,7 +2347,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
           ]
         );
         await syncAccountBalances(tx, bookId);
-        const updated = await tx.get<Record<string, unknown>>("SELECT * FROM reserves WHERE id = $1", [reserveId]);
+        const updated = await tx.get<Record<string, unknown>>("SELECT * FROM reserves WHERE id = $1", [res.id]);
         return { reserve: mapReserve(updated!), transactionId: txId };
       });
     },
@@ -2530,74 +2358,6 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
         const { returnedCents } = await deleteReserveTx(tx, bookId, reserveId);
         return { returnedCents };
       });
-    },
-
-    async deleteStructureFromAi(
-      userId: string,
-      bookId: string,
-      entityType: "book" | "bank" | "account" | "reserve",
-      entityId: string,
-      confirmedInChat: boolean
-    ): Promise<{ summary: string; returnedCents?: number }> {
-      if (!confirmedInChat) {
-        throw new LedgerError(
-          "Apagar livro, banco, conta ou reserva exige confirmação explícita ('sim') no chat do Grok (ADR-0005).",
-          409,
-          { requiresConfirmationInChat: true, entityType, entityId }
-        );
-      }
-
-      const now = new Date().toISOString();
-      const out = await db.withTransaction(async (tx) => {
-        const book = await assertBookOwner(tx, userId, bookId);
-        let summary = "";
-        let returnedCents: number | undefined;
-
-        if (entityType === "reserve") {
-          const res = await deleteReserveTx(tx, bookId, entityId);
-          returnedCents = res.returnedCents;
-          summary = `Apagou Reserva '${res.reserve.name}' (devolveu R$ ${formatBRLShort(res.returnedCents)} à Conta corrente)`;
-        } else if (entityType === "account") {
-          const acc = await deleteAccountTx(tx, bookId, entityId);
-          summary = `Apagou conta '${acc.name}' no livro ${book.name}`;
-        } else if (entityType === "bank") {
-          const bank = await assertBankInBook(tx, bookId, entityId);
-          await deleteBankTx(tx, bookId, entityId);
-          summary = `Apagou banco '${bank.name}' e seus dados no livro ${book.name}`;
-        } else if (entityType === "book") {
-          const target = await assertBookOwner(tx, userId, entityId);
-          await deleteBookTx(tx, entityId);
-          summary = `Apagou livro '${target.name}'`;
-        }
-
-        await tx.run(
-          `INSERT INTO ai_logs (id, user_id, book_id, book_name, tool_name, summary, entity_type, entity_id, snapshot_json, undone, created_at)
-           VALUES ($1,$2,$3,$4,'apagar_estrutura',$5,$6,$7,$8,0,$9)`,
-          [
-            newId("ailog"),
-            userId,
-            book.id,
-            book.name,
-            summary,
-            entityType,
-            entityId,
-            JSON.stringify({ action: "structure_deleted", entityType, entityId, returnedCents }),
-            now,
-          ]
-        );
-
-        return { summary, returnedCents, bookId: book.id };
-      });
-
-      eventBus.emit({
-        type: "ai_transaction_changed",
-        userId,
-        bookId: out.bookId,
-        summary: out.summary,
-        at: now,
-      });
-
-      return { summary: out.summary, returnedCents: out.returnedCents };
     },
 
     async createCategory(
@@ -2635,177 +2395,14 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       await db.run("DELETE FROM tags WHERE book_id = $1 AND id = $2", [bookId, tagId]);
     },
 
-    async listAiLogs(userId: string): Promise<AiLogEntry[]> {
-      const rows = await db.query<Record<string, unknown>>(
-        "SELECT * FROM ai_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 60",
-        [userId]
-      );
-      return Promise.all(
-        rows.map(async (r) => {
-          const undone = Boolean(Number(r.undone));
-          let canUndoDirect = !undone && r.entity_type === "transaction";
-          let requiresChatReason: string | null = null;
-          const snapshot = r.snapshot_json ? JSON.parse(String(r.snapshot_json)) : null;
-
-          if (canUndoDirect && snapshot?.action !== "restore_transaction") {
-            const tx = await db.get<Record<string, unknown>>(
-              "SELECT user_corrected, refunded FROM transactions WHERE id = $1",
-              [r.entity_id]
-            );
-            if (tx && (Number(tx.user_corrected) === 1 || Number(tx.refunded) === 1)) {
-              canUndoDirect = false;
-              requiresChatReason = "Lançamento corrigido ou estornado por você — pede confirmação no chat do Grok.";
-            }
-          }
-          return {
-            id: String(r.id),
-            userId: String(r.user_id),
-            bookId: String(r.book_id),
-            bookName: String(r.book_name),
-            toolName: String(r.tool_name),
-            summary: String(r.summary),
-            entityType: String(r.entity_type),
-            entityId: String(r.entity_id),
-            canUndoDirect,
-            requiresChatReason,
-            undone,
-            createdAt: String(r.created_at),
-          };
-        })
-      );
-    },
-
-    async undoAiLog(userId: string, logId: string): Promise<void> {
-      const now = new Date().toISOString();
-      const todayIso = getTodayIso();
-      const undoneMeta = await db.withTransaction(async (tx) => {
-        const row = await tx.get<Record<string, unknown>>(
-          "SELECT * FROM ai_logs WHERE id = $1 AND user_id = $2",
-          [logId, userId]
-        );
-        if (!row) throw new LedgerError("Entrada de log não encontrada.", 404);
-        if (Number(row.undone) === 1) throw new LedgerError("Chamada já desfeita.", 400);
-
-        const logBookId = String(row.book_id);
-        const snapshot = row.snapshot_json ? JSON.parse(String(row.snapshot_json)) : null;
-
-        if (row.entity_type === "transaction") {
-          if (snapshot?.action === "restore_transaction" && snapshot.transaction) {
-            const orig = snapshot.transaction as Transaction;
-            await assertAccountInBook(tx, logBookId, orig.accountId);
-            await tx.run(
-              `INSERT INTO transactions (
-                id, book_id, account_id, destination_account_id, linked_book_id, linked_transaction_id, reserve_id,
-                investment_id, refund_of_tx_id, invoice_cycle_key, kind, transfer_subtype, status, status_manual,
-                description, amount_cents, date, category_id, tags_json, is_pix, refunded,
-                installment_group_id, installment_number, installment_total, recurrence_group_id, recurrence_active,
-                ai_created, ai_modified_at, user_corrected, source, external_id, created_at
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)`,
-              [
-                orig.id,
-                orig.bookId,
-                orig.accountId,
-                orig.destinationAccountId ?? null,
-                orig.linkedBookId ?? null,
-                orig.linkedTransactionId ?? null,
-                orig.reserveId ?? null,
-                orig.investmentId ?? null,
-                orig.refundOfTransactionId ?? null,
-                orig.invoiceCycleKey ?? null,
-                orig.kind,
-                orig.transferSubtype ?? null,
-                orig.status ?? "realized",
-                orig.statusManual ? 1 : 0,
-                orig.description,
-                orig.amountCents,
-                orig.date,
-                orig.categoryId ?? null,
-                JSON.stringify(orig.tags ?? []),
-                orig.isPix ? 1 : 0,
-                orig.refunded ? 1 : 0,
-                orig.installmentGroupId ?? null,
-                orig.installmentNumber ?? null,
-                orig.installmentTotal ?? null,
-                orig.recurrenceGroupId ?? null,
-                orig.recurrenceActive ? 1 : 0,
-                orig.aiCreated ? 1 : 0,
-                orig.aiModifiedAt ?? null,
-                orig.userCorrected ? 1 : 0,
-                orig.source ?? (orig.aiCreated ? "ai" : "manual"),
-                orig.externalId ?? null,
-                orig.createdAt,
-              ]
-            );
-          } else if (snapshot?.action === "revert_transaction" && snapshot.before) {
-            const before = snapshot.before as Transaction;
-            const currentRow = await tx.get<Record<string, unknown>>(
-              "SELECT * FROM transactions WHERE id = $1 AND book_id = $2",
-              [row.entity_id, logBookId]
-            );
-            if (currentRow) {
-              const current = mapTransaction(currentRow, todayIso);
-              if (current.userCorrected || current.refunded) {
-                throw new LedgerError(
-                  "Este lançamento teve correção humana. Confirme o desfazer no chat do Grok.",
-                  409,
-                  { requiresConfirmationInChat: true }
-                );
-              }
-              await tx.run(
-                `UPDATE transactions SET description=$1, amount_cents=$2, date=$3, account_id=$4, category_id=$5, tags_json=$6, is_pix=$7, status=$8, status_manual=$9, ai_modified_at=$10 WHERE id=$11`,
-                [
-                  before.description,
-                  before.amountCents,
-                  before.date,
-                  before.accountId,
-                  before.categoryId ?? null,
-                  JSON.stringify(before.tags ?? []),
-                  before.isPix ? 1 : 0,
-                  before.status ?? "realized",
-                  before.statusManual ? 1 : 0,
-                  before.aiModifiedAt ?? null,
-                  before.id,
-                ]
-              );
-            }
-          } else {
-            const currentRow = await tx.get<Record<string, unknown>>(
-              "SELECT * FROM transactions WHERE id = $1 AND book_id = $2",
-              [row.entity_id, logBookId]
-            );
-            if (currentRow) {
-              const current = mapTransaction(currentRow, todayIso);
-              if (current.userCorrected || current.refunded) {
-                throw new LedgerError(
-                  "Este lançamento teve correção humana. Confirme o desfazer no chat do Grok.",
-                  409,
-                  { requiresConfirmationInChat: true }
-                );
-              }
-              await tx.run("DELETE FROM transactions WHERE id = $1 AND book_id = $2", [current.id, logBookId]);
-              if (current.transferSubtype === "invoice_payment" && current.destinationAccountId && current.invoiceCycleKey) {
-                await tx.run("DELETE FROM invoice_states WHERE card_id = $1 AND cycle_key = $2", [
-                  current.destinationAccountId,
-                  current.invoiceCycleKey,
-                ]);
-              }
-            }
-          }
-          await syncAccountBalances(tx, logBookId);
-        }
-
-        await tx.run("UPDATE ai_logs SET undone = 1 WHERE id = $1", [logId]);
-        return { bookId: logBookId, summary: String(row.summary) };
-      });
-
-      eventBus.emit({
-        type: "ai_undo",
-        userId,
-        bookId: undoneMeta.bookId,
-        summary: `Desfez: ${undoneMeta.summary}`,
-        at: now,
-      });
-    },
+    ...createLedgerAiSeam({
+      db,
+      eventBus,
+      deleteBookTx,
+      deleteBankTx,
+      deleteAccountTx,
+      deleteReserveTx,
+    }),
 
     async exportBookCsv(
       userId: string,
@@ -2835,55 +2432,14 @@ export function createLedger(db: DbClient, eventBus: AiEventBus) {
       };
     },
 
-    /**
-     * Seam interno para o adaptador Open Finance (ADR-0007):
-     * reconcilia o saldo real reportado pelo banco na conta vinculada (ajustando initial_balance_cents
-     * para preservar a derivação matemática do livro) e atualiza metadados de limite/fechamento de cartão.
-     */
-    async reconcileOpenFinanceAccount(
-      bookId: string,
-      accountId: string,
-      opts: {
-        realBalanceCents?: number;
-        limitCents?: number | null;
-        closingDay?: number | null;
-        dueDay?: number | null;
-      }
-    ): Promise<Account> {
-      return db.withTransaction(async (tx) => {
-        const stateBefore = await computeBookState(tx, bookId);
-        const current = stateBefore.accounts.find((a) => a.id === accountId);
-        if (!current) {
-          throw new LedgerError("Conta vinculada ao Open Finance não encontrada.", 404);
-        }
-
-        if (current.type === "checking" && opts.realBalanceCents !== undefined) {
-          const delta = opts.realBalanceCents - current.balanceCents;
-          if (delta !== 0) {
-            const nextInitial = current.initialBalanceCents + delta;
-            await tx.run("UPDATE accounts SET initial_balance_cents = $1, balance_cents = $2 WHERE id = $3", [
-              nextInitial,
-              opts.realBalanceCents,
-              accountId,
-            ]);
-          }
-        } else if (current.type === "card") {
-          const nextLimit =
-            opts.limitCents != null && opts.limitCents > 0 ? opts.limitCents : current.limitCents ?? null;
-          const nextClosing = current.closingDay ?? opts.closingDay ?? null;
-          const nextDue = current.dueDay ?? opts.dueDay ?? null;
-          await tx.run("UPDATE accounts SET limit_cents = $1, closing_day = $2, due_day = $3 WHERE id = $4", [
-            nextLimit,
-            nextClosing,
-            nextDue,
-            accountId,
-          ]);
-        }
-
-        const synced = await syncAccountBalances(tx, bookId);
-        return synced.find((a) => a.id === accountId)!;
-      });
-    },
+    ...createLedgerOpenFinanceSeam({
+      db,
+      eventBus,
+      clock: opts?.clock,
+      mapTransaction,
+      computeBookState,
+      syncAccountBalances,
+    }),
   };
 }
 

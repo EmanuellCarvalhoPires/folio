@@ -466,36 +466,38 @@ export function TransactionDetailModal({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-folio-line">
           <div className="flex flex-wrap gap-2">
-            {account?.type === "card" && (
+            {tx.source !== "open_finance" && account?.type === "card" && (
               <button type="button" disabled={busy} onClick={handleRefund} className="folio-btn px-3 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
                 <RotateCcw className="w-3.5 h-3.5" />
                 {tx.refunded ? "Desfazer estorno" : "Estornar"}
               </button>
             )}
-            {tx.installmentGroupId && (
+            {tx.source !== "open_finance" && tx.installmentGroupId && (
               <button type="button" disabled={busy} onClick={handleSettle} className="folio-btn px-3 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
                 Quitar o resto
               </button>
             )}
             {tx.recurrenceGroupId && tx.recurrenceActive && (
-              <button type="button" disabled={busy} onClick={handleStopRec} className="folio-btn px-3 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
+              <button type="button" disabled={busy} onClick={handleStopRec} className="folio-btn px-3 py-2 bg-folio-despesa-soft text-folio-despesa text-xs">
                 Encerrar recorrência
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <button type="button" disabled={busy} onClick={handleDelete} className="folio-btn px-3.5 py-2 bg-folio-despesa-soft text-folio-despesa text-xs">
-              <Trash2 className="w-3.5 h-3.5" />
-              Apagar
-            </button>
-            {tx.kind !== "transfer" && (
-              <button type="button" onClick={onEdit} className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs">
-                <Pencil className="w-3.5 h-3.5" />
-                Editar lançamento
+          {tx.source !== "open_finance" && (
+            <div className="flex items-center gap-2">
+              <button type="button" disabled={busy} onClick={handleDelete} className="folio-btn px-3.5 py-2 bg-folio-despesa-soft text-folio-despesa text-xs">
+                <Trash2 className="w-3.5 h-3.5" />
+                Apagar
               </button>
-            )}
-          </div>
+              {tx.kind !== "transfer" && (
+                <button type="button" onClick={onEdit} className="folio-btn px-4 py-2 bg-folio-accent text-folio-on-accent text-xs">
+                  <Pencil className="w-3.5 h-3.5" />
+                  Editar lançamento
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </ModalShell>

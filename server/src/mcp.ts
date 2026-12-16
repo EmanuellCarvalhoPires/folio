@@ -1,9 +1,14 @@
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import type { DbClient } from "./db.js";
+import {
+  centsToBRL,
+  type InvoiceCycle,
+  type PatrimonySummary,
+  type Transaction,
+} from "@folio/shared";
 import type { ServerConfig } from "./config.js";
-import { sha256 } from "./auth.js";
+import type { IdentityModule } from "./auth.js";
 import { LedgerError, type Ledger } from "./ledger.js";
 
 interface JsonRpcRequest {
@@ -130,7 +135,8 @@ const MCP_TOOLS = [
   },
   {
     name: "resumo_mes",
-    description: "Retorna resumo de receitas, despesas, saldo, contas, bancos e lançamentos de um mês. Exige `book` (ID ou nome do livro).",
+    description:
+      "Retorna o resumo de COMPETÊNCIA de um mês (receitas alocadas por competência, faturas cujo mês de consumo é aquele mês e despesas à vista), com todos os valores em reais (*BRL). Por padrão omite a lista de lançamentos (use includeTransactions: true se precisar detalhar).",
     inputSchema: {
       type: "object",
       required: ["book"],
@@ -138,6 +144,10 @@ const MCP_TOOLS = [
         book: { type: "string", description: "ID ou nome do Livro (obrigatório)." },
         year: { type: "number", description: "Ano (ex.: 2026)." },
         month: { type: "number", description: "Mês 1..12." },
+        includeTransactions: {
+          type: "boolean",
+          description: "Se true, inclui a lista enxuta de lançamentos do mês (padrão: false).",
+        },
       },
     },
   },
@@ -190,13 +200,20 @@ const MCP_TOOLS = [
   },
   {
     name: "listar_faturas",
-    description: "Lista faturas por ciclo de fechamento dos cartões de um livro (ADR-0002).",
+    description:
+      "Lista faturas dos cartões de um livro em reais (*BRL), separando valor oficial do Open Finance (officialTotalBRL), diferença não detalhada (unlistedOpenFinanceBRL), previstos manuais/IA (manualForecastBRL) e total projetado (projectedTotalBRL). Filtra por mês de pagamento/vencimento (paymentMonth) por padrão.",
     inputSchema: {
       type: "object",
       required: ["book"],
       properties: {
         book: { type: "string" },
-        cycle: { type: "string", description: "YYYY-MM (ex.: 2026-12)." },
+        paymentMonth: { type: "string", description: "Mês de vencimento/pagamento YYYY-MM (Caixa — padrão: mês atual)." },
+        competenceMonth: { type: "string", description: "Filtra pelo mês de consumo/competência YYYY-MM (opcional)." },
+        cycle: { type: "string", description: "Filtra pelo ciclo de fechamento YYYY-MM (opcional)." },
+        includeTransactions: {
+          type: "boolean",
+          description: "Se true, inclui os lançamentos enxutos de cada fatura (padrão: false).",
+        },
       },
     },
   },
@@ -260,12 +277,74 @@ const MCP_TOOLS = [
   },
   {
     name: "resumo_patrimonio",
-    description: "Retorna a hierarquia patrimonial real em 5 camadas (Liquidez, Reservas, Investimentos, Passivos, Patrimônio Líquido) + Saldo livre após faturas e limites dos cartões (ADR-0008).",
+    description: "Retorna a hierarquia patrimonial real em 5 camadas (Liquidez, Reservas, Investimentos, Passivos, Patrimônio Líquido) + Saldo livre após faturas e limites dos cartões em reais (*BRL) (ADR-0008).",
     inputSchema: {
       type: "object",
       required: ["book"],
       properties: {
         book: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "projecao_fluxo_caixa",
+    description:
+      "Calcula no servidor a projeção mensal de FLUXO DE CAIXA (por paymentMonth / vencimento real) para N meses futuros (padrão 6), já somando receitas, faturas (oficial + previsto manual/IA), despesas de conta corrente, saldo inicial e saldo final em reais (*BRL). Use sempre esta tool para projeções de saldo futuro.",
+    inputSchema: {
+      type: "object",
+      required: ["book"],
+      properties: {
+        book: { type: "string", description: "ID ou nome do Livro (obrigatório)." },
+        startMonth: { type: "string", description: "Mês inicial YYYY-MM (padrão: próximo mês)." },
+        months: { type: "number", description: "Quantidade de meses (1..24, padrão: 6)." },
+      },
+    },
+  },
+  {
+    name: "listar_recorrencias",
+    description: "Lista as regras de recorrência dinâmica ativa (sem data fim) de um livro em reais (*BRL).",
+    inputSchema: {
+      type: "object",
+      required: ["book"],
+      properties: {
+        book: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "criar_recorrencia",
+    description:
+      "Cria uma regra de recorrência dinâmica (sem data fim por padrão) para receitas ou despesas fixas mensais (ex.: salário, assinaturas). Projetada automaticamente em qualquer horizonte futuro e reconciliada quando o Open Finance importa o lançamento real.",
+    inputSchema: {
+      type: "object",
+      required: ["book", "accountName", "kind", "description", "amountBRL", "dayOfMonth"],
+      properties: {
+        book: { type: "string" },
+        accountName: { type: "string" },
+        kind: { type: "string", enum: ["income", "expense"] },
+        description: { type: "string" },
+        amountBRL: { type: "number" },
+        dayOfMonth: { type: "number", description: "Dia do mês (1..31)." },
+        startDate: { type: "string", description: "YYYY-MM-DD (padrão: hoje)." },
+        endDate: { type: "string", description: "YYYY-MM-DD opcional (omita para sem data fim)." },
+        categoryName: { type: "string" },
+        isPix: { type: "boolean" },
+        competenceOffsetMonths: {
+          type: "number",
+          description: "0 (padrão) ou -1 para salário recebido no início do mês referente ao mês anterior.",
+        },
+      },
+    },
+  },
+  {
+    name: "apagar_recorrencia",
+    description: "Encerra uma regra de recorrência dinâmica ativa do livro.",
+    inputSchema: {
+      type: "object",
+      required: ["book", "ruleId"],
+      properties: {
+        book: { type: "string" },
+        ruleId: { type: "string" },
       },
     },
   },
@@ -326,11 +405,109 @@ const movimentarReservaSchema = z.object({
 const resumoMesSchema = z.object({
   year: z.coerce.number().int().min(2000).max(2100).optional(),
   month: z.coerce.number().int().min(1).max(12).optional(),
+  includeTransactions: z.boolean().optional().default(false),
 });
 
 const listarFaturasSchema = z.object({
+  paymentMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  competenceMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
   cycle: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  includeTransactions: z.boolean().optional().default(false),
 });
+
+const projecaoFluxoCaixaSchema = z.object({
+  startMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  months: z.coerce.number().int().min(1).max(24).optional().default(6),
+});
+
+const criarRecorrenciaSchema = z.object({
+  accountName: z.string().min(1, "Informe accountName."),
+  kind: z.enum(["income", "expense"]),
+  description: z.string().min(1, "Informe description."),
+  amountBRL: z.coerce.number().positive("Informe amountBRL maior que zero."),
+  dayOfMonth: z.coerce.number().int().min(1).max(31),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  categoryName: z.string().optional(),
+  isPix: z.boolean().optional(),
+  competenceOffsetMonths: z.coerce.number().int().min(-1).max(0).optional(),
+});
+
+const apagarRecorrenciaSchema = z.object({
+  ruleId: z.string().min(1, "Informe ruleId."),
+});
+
+function compactPatrimony(p: PatrimonySummary) {
+  return {
+    liquidityBRL: centsToBRL(p.liquidityCents),
+    projectedLiquidityBRL: centsToBRL(p.projectedLiquidityCents),
+    reservesBRL: centsToBRL(p.reservesCents),
+    investmentsBRL: centsToBRL(p.investmentsCents),
+    totalAssetsBRL: centsToBRL(p.totalAssetsCents),
+    openInvoicesBRL: centsToBRL(p.openInvoicesCents),
+    liabilitiesBRL: centsToBRL(p.liabilitiesCents),
+    netWorthBRL: centsToBRL(p.netWorthCents),
+    freeBalanceAfterInvoicesBRL: centsToBRL(p.freeBalanceAfterInvoicesCents),
+  };
+}
+
+function compactTransaction(tx: Transaction, accountNameById: ReadonlyMap<string, string>) {
+  const out: Record<string, unknown> = {
+    id: tx.id,
+    date: tx.date,
+    accountName: accountNameById.get(tx.accountId) ?? tx.accountId,
+    kind: tx.kind,
+    description: tx.description,
+    amountBRL: centsToBRL(tx.amountCents),
+    status: tx.status,
+    source: tx.source ?? "manual",
+  };
+  if (tx.invoiceCycleKey) out.invoiceCycleKey = tx.invoiceCycleKey;
+  if (tx.installmentNumber != null && tx.installmentTotal != null) {
+    out.installment = `${tx.installmentNumber}/${tx.installmentTotal}`;
+  }
+  if (tx.isPix) out.isPix = true;
+  if (tx.refunded) out.refunded = true;
+  if (tx.competenceOffsetMonths) out.competenceOffsetMonths = tx.competenceOffsetMonths;
+  return out;
+}
+
+function compactInvoice(
+  inv: InvoiceCycle,
+  accountNameById: ReadonlyMap<string, string>,
+  includeTransactions: boolean
+) {
+  const out: Record<string, unknown> = {
+    cardId: inv.cardId,
+    cardName: inv.cardName,
+    last4: inv.last4,
+    paymentMonth: inv.paymentMonth,
+    competenceMonth: inv.competenceMonth,
+    cycleKey: inv.cycleKey,
+    closingDate: inv.periodEnd,
+    dueDate: inv.dueDate,
+    status: inv.status,
+    officialTotalBRL: centsToBRL(inv.officialTotalCents),
+    manualForecastBRL: centsToBRL(inv.manualForecastCents),
+    projectedTotalBRL: centsToBRL(inv.projectedTotalCents),
+    paidBRL: centsToBRL(inv.paidCents),
+    remainingBRL: centsToBRL(inv.remainingCents),
+    limitBRL: centsToBRL(inv.limitCents),
+    totalCardDebtBRL: centsToBRL(inv.totalCardDebtCents),
+    availableLimitBRL: centsToBRL(inv.availableLimitCents),
+    transactionCount: inv.transactions.length,
+  };
+  if (inv.unlistedOpenFinanceCents > 0) {
+    out.unlistedOpenFinanceBRL = centsToBRL(inv.unlistedOpenFinanceCents);
+  }
+  if (inv.refundedCents > 0) {
+    out.refundedBRL = centsToBRL(inv.refundedCents);
+  }
+  if (includeTransactions) {
+    out.transactions = inv.transactions.map((t) => compactTransaction(t, accountNameById));
+  }
+  return out;
+}
 
 const criarLancamentoSchema = z.object({
   accountName: z.string().min(1, "Informe accountName."),
@@ -383,9 +560,9 @@ const efetivarLancamentoSchema = z.object({
 
 export async function registerMcpRoute(
   app: FastifyInstance,
-  deps: { db: DbClient; ledger: Ledger; config: ServerConfig }
+  deps: { identity: Pick<IdentityModule, "authenticateMcpToken">; ledger: Ledger; config: ServerConfig }
 ): Promise<void> {
-  const { db, ledger, config } = deps;
+  const { identity, ledger, config } = deps;
   const sessions = new Map<string, { userId: string; createdAt: number }>();
 
   const mcpRateLimit = config.rateLimitEnabled
@@ -399,16 +576,12 @@ export async function registerMcpRoute(
       reply.code(401).send({ error: "Token MCP ausente. Envie Authorization: Bearer <token>." });
       return null;
     }
-    const tokenRow = await db.get<{ id: string; user_id: string }>(
-      "SELECT id, user_id FROM mcp_tokens WHERE token_hash = $1",
-      [sha256(rawToken)]
-    );
-    if (!tokenRow) {
+    const authUser = await identity.authenticateMcpToken(rawToken);
+    if (!authUser) {
       reply.code(401).send({ error: "Token MCP inválido ou revogado." });
       return null;
     }
-    await db.run("UPDATE mcp_tokens SET last_used_at = $1 WHERE id = $2", [new Date().toISOString(), tokenRow.id]);
-    return { userId: tokenRow.user_id };
+    return authUser;
   }
 
   app.get("/mcp", mcpRateLimit, async (req, reply) => {
@@ -517,7 +690,7 @@ export async function registerMcpRoute(
               name,
               type,
               color,
-              totalBalanceCents,
+              totalBalanceBRL: centsToBRL(totalBalanceCents),
               bankCount,
             })),
           });
@@ -546,15 +719,11 @@ export async function registerMcpRoute(
         if (toolName === "criar_conta") {
           const parsed = criarContaSchema.safeParse(args);
           if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
-          let bankId = parsed.data.bankId ?? null;
-          if (!bankId && parsed.data.bankName) {
-            const bank = await ledger.resolveBankByName(book.id, parsed.data.bankName);
-            bankId = bank.id;
-          }
           const account = await ledger.createAccount(userId, book.id, {
             name: parsed.data.name,
             type: parsed.data.type,
-            bankId,
+            bankId: parsed.data.bankId ?? null,
+            bankName: parsed.data.bankName ?? null,
             balanceCents: Math.round(parsed.data.balanceBRL * 100),
             last4: parsed.data.last4 ?? null,
             limitCents: parsed.data.limitBRL != null ? Math.round(parsed.data.limitBRL * 100) : null,
@@ -582,10 +751,9 @@ export async function registerMcpRoute(
         if (toolName === "criar_reserva") {
           const parsed = criarReservaSchema.safeParse(args);
           if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
-          const checking = await ledger.resolveAccountByName(book.id, parsed.data.checkingAccountName);
           const reserve = await ledger.createReserve(userId, book.id, {
             name: parsed.data.name,
-            checkingAccountId: checking.id,
+            checkingAccountName: parsed.data.checkingAccountName,
             goalCents: Math.round(parsed.data.goalBRL * 100),
             goalDate: parsed.data.goalDate ?? null,
             cdiAnnualPct: parsed.data.cdiAnnualPct,
@@ -597,8 +765,7 @@ export async function registerMcpRoute(
         if (toolName === "movimentar_reserva") {
           const parsed = movimentarReservaSchema.safeParse(args);
           if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
-          const reserve = await ledger.resolveReserveByName(book.id, parsed.data.reserveName);
-          const moved = await ledger.moveReserve(userId, book.id, reserve.id, {
+          const moved = await ledger.moveReserve(userId, book.id, parsed.data.reserveName, {
             action: parsed.data.action,
             amountCents: Math.round(parsed.data.amountBRL * 100),
             date: parsed.data.date,
@@ -612,43 +779,84 @@ export async function registerMcpRoute(
           const now = new Date();
           const year = parsed.data.year ?? now.getUTCFullYear();
           const month = parsed.data.month ?? now.getUTCMonth() + 1;
-          const ov = await ledger.getOverview(userId, book.id, year, month);
-          return ok({
+          const ov = await ledger.getCompetenceOverview(userId, book.id, year, month);
+          const accNameById = new Map(ov.accounts.map((a) => [a.id, a.name]));
+          const payload: Record<string, unknown> = {
             book: { id: ov.book.id, name: ov.book.name },
-            year,
-            month,
-            incomeCents: ov.summary.incomeCents,
-            expenseCents: ov.summary.expenseCents,
-            netCents: ov.summary.netCents,
-            projected: ov.summary.projected,
-            patrimony: ov.patrimony,
-            accounts: ov.accounts.map((a) => ({
-              id: a.id,
-              name: a.name,
-              type: a.type,
-              balanceCents: a.balanceCents,
-              projectedBalanceCents: a.projectedBalanceCents,
-              totalDebtCents: a.totalDebtCents,
-              availableLimitCents: a.availableLimitCents,
-            })),
-            reserves: ov.reserves.map((r) => ({ id: r.id, name: r.name, balanceCents: r.balanceCents })),
-            transactions: ov.transactions,
-          });
+            mode: "competence",
+            month: ov.competenceMonth,
+            incomeBRL: centsToBRL(ov.incomeCents),
+            checkingExpensesBRL: centsToBRL(ov.checkingExpensesCents),
+            cardInvoicesOfficialBRL: centsToBRL(ov.cardInvoicesOfficialCents),
+            cardInvoicesManualForecastBRL: centsToBRL(ov.cardInvoicesManualForecastCents),
+            cardInvoicesProjectedBRL: centsToBRL(ov.cardInvoicesProjectedCents),
+            totalExpensesOfficialBRL: centsToBRL(ov.totalExpensesOfficialCents),
+            totalExpensesProjectedBRL: centsToBRL(ov.totalExpensesProjectedCents),
+            netProjectedBRL: centsToBRL(ov.netProjectedCents),
+            patrimony: compactPatrimony(ov.patrimony),
+            accounts: ov.accounts.map((a) => {
+              const row: Record<string, unknown> = {
+                id: a.id,
+                name: a.name,
+                type: a.type,
+              };
+              if (a.type === "card") {
+                row.totalDebtBRL = centsToBRL(a.totalDebtCents ?? 0);
+                row.availableLimitBRL = centsToBRL(a.availableLimitCents ?? 0);
+              } else {
+                row.balanceBRL = centsToBRL(a.balanceCents);
+                row.projectedBalanceBRL = centsToBRL(a.projectedBalanceCents);
+              }
+              return row;
+            }),
+            reserves: ov.reserves.map((r) => ({ id: r.id, name: r.name, balanceBRL: centsToBRL(r.balanceCents) })),
+            invoices: ov.invoices.map((inv) => compactInvoice(inv, accNameById, false)),
+            transactionCount: ov.transactions.length,
+          };
+          if (parsed.data.includeTransactions) {
+            payload.transactions = ov.transactions.map((t) => compactTransaction(t, accNameById));
+          }
+          return ok(payload);
         }
 
         if (toolName === "listar_faturas") {
           const parsed = listarFaturasSchema.safeParse(args);
-          if (!parsed.success) return fail("Informe `cycle` no formato YYYY-MM.");
-          const cycle = parsed.data.cycle ?? new Date().toISOString().slice(0, 7);
-          const invoices = await ledger.getInvoices(userId, book.id, cycle);
-          return ok({ book: { id: book.id, name: book.name }, cycle, invoices });
+          if (!parsed.success) return fail("Informe paymentMonth, competenceMonth ou cycle no formato YYYY-MM.");
+          const defaultMonth = new Date().toISOString().slice(0, 7);
+          const filterBy = parsed.data.cycle
+            ? "cycle"
+            : parsed.data.competenceMonth
+              ? "competenceMonth"
+              : "paymentMonth";
+          const monthValue = parsed.data.cycle ?? parsed.data.competenceMonth ?? parsed.data.paymentMonth ?? defaultMonth;
+          const [invoices, patSummary] = await Promise.all([
+            ledger.getInvoices(userId, book.id, {
+              cycle: parsed.data.cycle,
+              competenceMonth: parsed.data.competenceMonth,
+              paymentMonth: parsed.data.paymentMonth ?? (!parsed.data.cycle && !parsed.data.competenceMonth ? defaultMonth : undefined),
+            }),
+            ledger.getPatrimonySummary(userId, book.id),
+          ]);
+          const accNameById = new Map(patSummary.accounts.map((a) => [a.id, a.name]));
+          return ok({
+            book: { id: book.id, name: book.name },
+            filterBy,
+            month: monthValue,
+            totals: {
+              officialBRL: centsToBRL(invoices.reduce((s, i) => s + i.officialTotalCents, 0)),
+              manualForecastBRL: centsToBRL(invoices.reduce((s, i) => s + i.manualForecastCents, 0)),
+              projectedBRL: centsToBRL(invoices.reduce((s, i) => s + i.projectedTotalCents, 0)),
+              remainingBRL: centsToBRL(invoices.reduce((s, i) => s + i.remainingCents, 0)),
+            },
+            invoices: invoices.map((inv) =>
+              compactInvoice(inv, accNameById, parsed.data.includeTransactions)
+            ),
+          });
         }
 
         if (toolName === "criar_lancamento") {
           const parsed = criarLancamentoSchema.safeParse(args);
           if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
-          const acc = await ledger.resolveAccountByName(book.id, parsed.data.accountName);
-          const categoryId = await ledger.resolveCategoryByName(book.id, parsed.data.categoryName);
           const amountCents = Math.round(parsed.data.amountBRL * 100);
           const date = parsed.data.date || new Date().toISOString().slice(0, 10);
 
@@ -656,12 +864,12 @@ export async function registerMcpRoute(
             userId,
             book.id,
             {
-              accountId: acc.id,
+              accountName: parsed.data.accountName,
               kind: parsed.data.kind,
               description: parsed.data.description,
               amountCents,
               date,
-              categoryId,
+              categoryName: parsed.data.categoryName ?? null,
               tags: parsed.data.tags ?? [],
               isPix: parsed.data.isPix,
             },
@@ -723,18 +931,14 @@ export async function registerMcpRoute(
         if (toolName === "pagar_fatura") {
           const parsed = pagarFaturaSchema.safeParse(args);
           if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
-          const card = await ledger.resolveAccountByName(book.id, parsed.data.cardName, "card");
-          const sourceAcc = parsed.data.sourceAccountName
-            ? await ledger.resolveAccountByName(book.id, parsed.data.sourceAccountName)
-            : undefined;
           const cycle = parsed.data.cycle ?? new Date().toISOString().slice(0, 7);
           const paid = await ledger.payInvoice(
             userId,
             book.id,
             {
-              cardId: card.id,
+              cardName: parsed.data.cardName,
               cycleKey: cycle,
-              sourceAccountId: sourceAcc?.id,
+              sourceAccountName: parsed.data.sourceAccountName,
               amountCents: parsed.data.amountBRL !== undefined ? Math.round(parsed.data.amountBRL * 100) : undefined,
               date: parsed.data.date,
             },
@@ -765,7 +969,7 @@ export async function registerMcpRoute(
           );
           return ok({
             ok: true,
-            refundTransactionId: ref.refundTransaction.id,
+            refundTransactionId: ref.refundTransaction?.id,
             originalRefunded: ref.original.refunded,
             summary: ref.summary,
           });
@@ -793,17 +997,129 @@ export async function registerMcpRoute(
           const res = await ledger.getPatrimonySummary(userId, book.id);
           return ok({
             book: { id: res.book.id, name: res.book.name },
-            patrimony: res.patrimony,
+            patrimony: compactPatrimony(res.patrimony),
             cards: res.accounts
               .filter((a) => a.type === "card")
               .map((c) => ({
                 id: c.id,
                 name: c.name,
-                limitCents: c.limitCents ?? 0,
-                totalDebtCents: c.totalDebtCents ?? 0,
-                availableLimitCents: c.availableLimitCents ?? 0,
+                limitBRL: centsToBRL(c.limitCents ?? 0),
+                totalDebtBRL: centsToBRL(c.totalDebtCents ?? 0),
+                availableLimitBRL: centsToBRL(c.availableLimitCents ?? 0),
               })),
           });
+        }
+
+        if (toolName === "projecao_fluxo_caixa") {
+          const parsed = projecaoFluxoCaixaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const proj = await ledger.getCashFlowProjection(userId, book.id, {
+            startMonth: parsed.data.startMonth,
+            months: parsed.data.months,
+          });
+          return ok({
+            book: proj.book,
+            mode: "cash_flow",
+            startMonth: proj.startMonth,
+            months: proj.months.map((m) => ({
+              month: m.month,
+              startingBalanceBRL: centsToBRL(m.startingBalanceCents),
+              incomeBRL: centsToBRL(m.incomeCents),
+              invoicesOfficialBRL: centsToBRL(m.invoicesOfficialCents),
+              invoicesManualForecastBRL: centsToBRL(m.invoicesManualForecastCents),
+              invoicesProjectedBRL: centsToBRL(m.invoicesProjectedCents),
+              checkingExpensesBRL: centsToBRL(m.checkingExpensesCents),
+              totalExpensesBRL: centsToBRL(m.totalExpensesCents),
+              netBRL: centsToBRL(m.netCents),
+              endingBalanceBRL: centsToBRL(m.endingBalanceCents),
+              invoices: m.invoices.map((inv) => {
+                const row: Record<string, unknown> = {
+                  cardName: inv.cardName,
+                  paymentMonth: inv.paymentMonth,
+                  competenceMonth: inv.competenceMonth,
+                  closingDate: inv.closingDate,
+                  dueDate: inv.dueDate,
+                  status: inv.status,
+                  officialTotalBRL: centsToBRL(inv.officialTotalCents),
+                  manualForecastBRL: centsToBRL(inv.manualForecastCents),
+                  projectedTotalBRL: centsToBRL(inv.projectedTotalCents),
+                };
+                if (inv.unlistedOpenFinanceCents > 0) {
+                  row.unlistedOpenFinanceBRL = centsToBRL(inv.unlistedOpenFinanceCents);
+                }
+                return row;
+              }),
+            })),
+            lowestMonth: proj.lowestMonth
+              ? { month: proj.lowestMonth.month, endingBalanceBRL: centsToBRL(proj.lowestMonth.endingBalanceCents) }
+              : null,
+            highestMonth: proj.highestMonth
+              ? { month: proj.highestMonth.month, endingBalanceBRL: centsToBRL(proj.highestMonth.endingBalanceCents) }
+              : null,
+            finalEndingBalanceBRL: centsToBRL(proj.finalEndingBalanceCents),
+          });
+        }
+
+        if (toolName === "listar_recorrencias") {
+          const [rules, pat] = await Promise.all([
+            ledger.listRecurringRules(userId, book.id),
+            ledger.getPatrimonySummary(userId, book.id),
+          ]);
+          const accNameById = new Map(pat.accounts.map((a) => [a.id, a.name]));
+          return ok({
+            book: { id: book.id, name: book.name },
+            rules: rules.map((r) => {
+              const row: Record<string, unknown> = {
+                id: r.id,
+                accountName: accNameById.get(r.accountId) ?? r.accountId,
+                kind: r.kind,
+                description: r.description,
+                amountBRL: centsToBRL(r.amountCents),
+                dayOfMonth: r.dayOfMonth,
+                startDate: r.startDate,
+              };
+              if (r.endDate) row.endDate = r.endDate;
+              if (r.competenceOffsetMonths) row.competenceOffsetMonths = r.competenceOffsetMonths;
+              return row;
+            }),
+          });
+        }
+
+        if (toolName === "criar_recorrencia") {
+          const parsed = criarRecorrenciaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const created = await ledger.createRecurringRule(
+            userId,
+            book.id,
+            {
+              accountName: parsed.data.accountName,
+              kind: parsed.data.kind,
+              description: parsed.data.description,
+              amountCents: Math.round(parsed.data.amountBRL * 100),
+              dayOfMonth: parsed.data.dayOfMonth,
+              startDate: parsed.data.startDate ?? new Date().toISOString().slice(0, 10),
+              endDate: parsed.data.endDate ?? null,
+              categoryName: parsed.data.categoryName ?? null,
+              isPix: parsed.data.isPix,
+              competenceOffsetMonths: parsed.data.competenceOffsetMonths,
+            },
+            { kind: "ai", toolName: "criar_recorrencia" }
+          );
+          return ok({
+            ok: true,
+            ruleId: created.rule.id,
+            summary: created.summary,
+          });
+        }
+
+        if (toolName === "apagar_recorrencia") {
+          const parsed = apagarRecorrenciaSchema.safeParse(args);
+          if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Parâmetros inválidos.");
+          const res = await ledger.deleteRecurringRule(userId, book.id, parsed.data.ruleId, {
+            kind: "ai",
+            toolName: "apagar_recorrencia",
+          });
+          return ok({ ok: true, summary: res.summary });
         }
 
         return fail(`Tool MCP desconhecida: ${toolName}`);

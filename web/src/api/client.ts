@@ -3,19 +3,20 @@ import type {
   AiLogEntry,
   Bank,
   Book,
+  BookOverview,
+  BookWithStats,
   Category,
+  InternalTransferOverride,
   Investment,
   InvoiceCycle,
   InvoiceStatus,
   McpTokenInfo,
-  MonthSummary,
   OpenFinanceConfigStatus,
   OpenFinanceItem,
   OpenFinanceMapping,
   OpenFinanceRemoteAccount,
   OpenFinanceStatusResponse,
   OpenFinanceSyncResult,
-  PatrimonySummary,
   PluggyAccountType,
   Reserve,
   Tag,
@@ -37,25 +38,8 @@ export function setStoredToken(token: string | null): void {
 
 const request = cloudTransport.request;
 
-export interface BookWithStats extends Book {
-  totalBalanceCents: number;
-  bankCount: number;
-  patrimony: PatrimonySummary;
-}
-
-export interface OverviewResponse {
-  book: Book;
-  banks: Bank[];
-  accounts: Account[];
-  categories: Category[];
-  tags: Tag[];
-  reserves: Reserve[];
-  investments: Investment[];
-  transactions: Transaction[];
-  invoices: InvoiceCycle[];
-  summary: MonthSummary;
-  patrimony: PatrimonySummary;
-}
+export type { BookWithStats };
+export type OverviewResponse = BookOverview;
 
 export interface ServerPublicConfig {
   allowRegistration: boolean;
@@ -115,6 +99,11 @@ export const api = {
     request<{ transaction: Transaction }>(`/api/books/${bookId}/transactions/${txId}/status`, {
       method: "PATCH",
       body: JSON.stringify({ status }),
+    }),
+  setTransactionInternalTransfer: (bookId: string, txId: string, override: InternalTransferOverride | null) =>
+    request<{ transaction: Transaction }>(`/api/books/${bookId}/transactions/${txId}/internal-transfer`, {
+      method: "PATCH",
+      body: JSON.stringify({ override }),
     }),
   deleteTransaction: (bookId: string, txId: string) =>
     request<{ ok: boolean }>(`/api/books/${bookId}/transactions/${txId}`, { method: "DELETE" }),

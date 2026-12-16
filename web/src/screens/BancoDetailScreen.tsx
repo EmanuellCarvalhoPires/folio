@@ -29,15 +29,14 @@ import { api } from "../api/client";
 import { useApp } from "../context/AppContext";
 import { BANK_STYLES, BankCard } from "../components/BankCard";
 import { StatusBadge } from "../components/StatusBadge";
-
-const CYCLES = [
-  { key: "2026-10", label: "Out 2026" },
-  { key: "2026-11", label: "Nov 2026" },
-  { key: "2026-12", label: "Dez 2026" },
-  { key: "2027-01", label: "Jan 2027" },
-];
-
-const MONTHS_SHORT = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
+import {
+  buildBankDetailView,
+  computeOpenCycleForCard,
+  formatCycleLabel,
+  getTodayIsoLocal,
+  MONTHS_SHORT,
+  shiftCycleKey,
+} from "../domain/bankDetailView";
 
 const INVESTMENT_TYPE_LABELS: Record<InvestmentType, string> = {
   cdb: "CDB / RDB",
@@ -64,10 +63,11 @@ interface BancoDetailProps {
 
 export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransaction }: BancoDetailProps) {
   const { overview, activeBookId, refresh, goBack, showToast } = useApp();
-  const [cycle, setCycle] = useState("2026-12");
+  const initialCard = overview?.accounts.find((a) => a.bankId === bankId && a.type === "card") ?? null;
+  const [cycle, setCycle] = useState(() => computeOpenCycleForCard(initialCard));
   const [cycleInvoices, setCycleInvoices] = useState<InvoiceCycle[]>(overview?.invoices || []);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [pickerYear, setPickerYear] = useState(2026);
+  const [pickerYear, setPickerYear] = useState(() => Number(computeOpenCycleForCard(initialCard).split("-")[0]) || 2026);
   const [monthTransactions, setMonthTransactions] = useState<Transaction[] | null>(null);
   const [activePanel, setActivePanel] = useState<BankPanel>({ kind: "checking" });
   const [flippedCardId, setFlippedCardId] = useState<string | null>(null);
@@ -113,52 +113,30 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
     };
   }, [activeBookId, cycle, overview?.transactions.length]);
 
-  const data = useMemo(() => {
-    if (!overview || !bank) return null;
-    const accounts = overview.accounts.filter((a) => a.bankId === bank.id);
-    const accIds = new Set(accounts.map((a) => a.id));
-    const checkingAccounts = accounts.filter((a) => a.type === "checking");
-    const checkingIds = new Set(checkingAccounts.map((a) => a.id));
-    const cards = accounts.filter((a) => a.type === "card");
-    const cardIds = new Set(cards.map((c) => c.id));
-    const bankInvoices = cycleInvoices.filter((inv) => cardIds.has(inv.cardId));
-    const invoiceByCard = new Map(bankInvoices.map((i) => [i.cardId, i]));
-    const reserves = overview.reserves.filter((r) => accIds.has(r.checkingAccountId));
-    const investments = (overview.investments || []).filter((inv) => inv.bankId === bank.id);
-    const sourceTxs = monthTransactions ?? overview.transactions;
-    const checkingTransactions = sourceTxs.filter((t) => checkingIds.has(t.accountId));
-
-    const checkingTotalCents = checkingAccounts.reduce((s, a) => s + a.balanceCents, 0);
-    const reservesTotalCents = reserves.reduce((s, r) => s + r.balanceCents, 0);
-    const investmentsTotalCents = investments.reduce((s, i) => s + i.currentCents, 0);
-    const cardDebtTotalCents = cards.reduce((s, c) => s + Math.max(0, c.totalDebtCents ?? 0), 0);
-    const totalAssetsCents = Math.max(0, checkingTotalCents) + reservesTotalCents + investmentsTotalCents;
-    const netBankCents = checkingTotalCents + reservesTotalCents + investmentsTotalCents - cardDebtTotalCents;
-
-    return {
-      accounts,
-      checkingAccounts,
-      cards,
-      bankInvoices,
-      invoiceByCard,
-      reserves,
-      investments,
-      checkingTransactions,
-      checkingTotalCents,
-      reservesTotalCents,
-      investmentsTotalCents,
-      cardDebtTotalCents,
-      totalAssetsCents,
-      netBankCents,
-    };
-  }, [overview, bank, cycleInvoices, monthTransactions]);
+  const data = useMemo(
+    () =>
+      buildBankDetailView({
+        overview,
+        bankId,
+        cycleInvoices,
+        monthTransactions,
+      }),
+    [overview, bankId, cycleInvoices, monthTransactions]
+  );
 
   useEffect(() => {
     if (!data) return;
     if (data.cards.length > 0) {
-      setActivePanel({ kind: "card", cardId: data.cards[0].id });
+      const primaryCard = data.cards[0];
+      setActivePanel({ kind: "card", cardId: primaryCard.id });
+      const openCycle = computeOpenCycleForCard(primaryCard);
+      setCycle(openCycle);
+      setPickerYear(Number(openCycle.split("-")[0]) || 2026);
     } else {
       setActivePanel({ kind: "checking" });
+      const todayCycle = getTodayIsoLocal().slice(0, 7);
+      setCycle(todayCycle);
+      setPickerYear(Number(todayCycle.split("-")[0]) || 2026);
     }
     setSearch("");
   }, [bankId]);
@@ -185,6 +163,11 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
   const selectedCardId = activePanel.kind === "card" ? activePanel.cardId : data.cards[0]?.id;
   const activeInvoice = selectedCardId ? data.invoiceByCard.get(selectedCardId) || null : null;
   const selectedCard = selectedCardId ? data.cards.find((c) => c.id === selectedCardId) || null : null;
+  const openCycleAnchor = computeOpenCycleForCard(selectedCard);
+  const quickCycles = [-2, -1, 0, 1].map((delta) => {
+    const key = shiftCycleKey(openCycleAnchor, delta);
+    return { key, label: formatCycleLabel(key) };
+  });
 
   const cashAccountsInBook = useMemo(
     () => (overview?.accounts || []).filter((a) => a.type !== "card"),
@@ -274,7 +257,7 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
               aria-expanded={pickerOpen}
               title={`Selecionar mês e ano (${cycle})`}
               className={`h-[38px] w-[38px] rounded-xl border inline-flex items-center justify-center transition cursor-pointer ${
-                !CYCLES.some((c) => c.key === cycle) || pickerOpen
+                !quickCycles.some((c) => c.key === cycle) || pickerOpen
                   ? "bg-folio-accent border-folio-accent text-folio-on-accent"
                   : "bg-folio-surface border-folio-line text-folio-text-sec hover:border-folio-line-strong hover:text-folio-text"
               }`}
@@ -332,7 +315,7 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
           </div>
 
           <div className="inline-flex items-center gap-1 p-1 bg-folio-surface border border-folio-line rounded-xl">
-            {CYCLES.map((c) => (
+            {quickCycles.map((c) => (
               <button
                 key={c.key}
                 type="button"
@@ -361,8 +344,48 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
 
       {/* Layout 2 colunas fiel à tela de Faturas */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Coluna Esquerda (5 cols): Patrimônio segmentado + Cartão principal + Módulos do banco */}
+        {/* Coluna Esquerda (5 cols): Cartão principal + Patrimônio segmentado + Módulos do banco */}
         <div className="xl:col-span-5 space-y-4">
+          {/* Cartão em destaque (se houver) */}
+          {selectedCard && activeInvoice && (
+            <div className="space-y-2">
+              <BankCard
+                bankSlug={bank.slug}
+                monogram={bank.monogram}
+                title={selectedCard.name}
+                last4={`•••• ${selectedCard.last4 || "0000"}`}
+                valueLabel={`Fatura ${activeInvoice.cycleKey}`}
+                valueCents={activeInvoice.totalCents}
+                usedLimitCents={selectedCard.totalDebtCents ?? activeInvoice.totalCardDebtCents ?? activeInvoice.totalCents}
+                limitCents={selectedCard.limitCents ?? 0}
+                closingDay={selectedCard.closingDay}
+                dueDay={selectedCard.dueDay}
+                metaText={`Fecha ${selectedCard.closingDay || 10} · Vence ${selectedCard.dueDay || 17}`}
+                selected={activePanel.kind === "card"}
+                flipped={flippedCardId === selectedCard.id}
+                onSelect={() => {
+                  setActivePanel({ kind: "card", cardId: selectedCard.id });
+                  setSearch("");
+                }}
+                onDoubleClick={() => setFlippedCardId((curr) => (curr === selectedCard.id ? null : selectedCard.id))}
+              />
+              <div className="flex items-center justify-between px-2">
+                <StatusBadge
+                  kind={
+                    activeInvoice.status === "paid"
+                      ? "paga"
+                      : activeInvoice.status === "overdue"
+                      ? "atrasada"
+                      : "aberto"
+                  }
+                />
+                <span className="text-xs font-semibold text-folio-muted tabular-nums">
+                  Vencimento: {activeInvoice.dueDate.split("-").reverse().join("/")}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Card Consolidado do Banco com barra segmentada */}
           <div className="bg-folio-surface border border-folio-line rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between">
@@ -402,45 +425,6 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
               ))}
             </div>
           </div>
-
-          {/* Cartão em destaque (se houver) */}
-          {selectedCard && activeInvoice && (
-            <div className="space-y-2">
-              <BankCard
-                bankSlug={bank.slug}
-                monogram={bank.monogram}
-                title={selectedCard.name}
-                last4={`•••• ${selectedCard.last4 || "0000"}`}
-                valueLabel={`Fatura ${activeInvoice.cycleKey}`}
-                valueCents={activeInvoice.totalCents}
-                limitCents={selectedCard.limitCents ?? 0}
-                closingDay={selectedCard.closingDay}
-                dueDay={selectedCard.dueDay}
-                metaText={`Fecha ${selectedCard.closingDay || 10} · Vence ${selectedCard.dueDay || 17}`}
-                selected={activePanel.kind === "card"}
-                flipped={flippedCardId === selectedCard.id}
-                onSelect={() => {
-                  setActivePanel({ kind: "card", cardId: selectedCard.id });
-                  setSearch("");
-                }}
-                onDoubleClick={() => setFlippedCardId((curr) => (curr === selectedCard.id ? null : selectedCard.id))}
-              />
-              <div className="flex items-center justify-between px-2">
-                <StatusBadge
-                  kind={
-                    activeInvoice.status === "paid"
-                      ? "paga"
-                      : activeInvoice.status === "overdue"
-                      ? "atrasada"
-                      : "aberto"
-                  }
-                />
-                <span className="text-xs font-semibold text-folio-muted tabular-nums">
-                  Vencimento: {activeInvoice.dueDate.split("-").reverse().join("/")}
-                </span>
-              </div>
-            </div>
-          )}
 
           {/* Lista clicável das 4 áreas do banco (mesmo estilo da coluna esquerda de Faturas) */}
           <div className="space-y-2.5">

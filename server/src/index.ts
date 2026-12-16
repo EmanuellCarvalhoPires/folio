@@ -7,9 +7,9 @@ import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import { loadConfig, type ServerConfig, type ServerConfigOverrides } from "./config.js";
 import { createDb, type DbClient } from "./db.js";
-import { createAiEventBus, createAuth } from "./auth.js";
+import { createAiEventBus, createIdentity, type IdentityModule } from "./auth.js";
 import { createLedger, type Ledger } from "./ledger.js";
-import { createPluggyService, type PluggyHttpClient, type PluggyService } from "./pluggy.js";
+import { createPluggyService, type ClockPort, type PluggyHttpClient, type PluggyService } from "./pluggy.js";
 import { seedDemoIfEmpty } from "./seed.js";
 import { registerApiRoutes } from "./api.js";
 import { registerMcpRoute } from "./mcp.js";
@@ -17,20 +17,29 @@ import { registerMcpRoute } from "./mcp.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export async function createApp(
-  overrides?: ServerConfigOverrides & { pluggyClient?: PluggyHttpClient }
-): Promise<{ app: FastifyInstance; db: DbClient; ledger: Ledger; pluggy: PluggyService; config: ServerConfig }> {
+  overrides?: ServerConfigOverrides & { pluggyClient?: PluggyHttpClient; clock?: ClockPort }
+): Promise<{
+  app: FastifyInstance;
+  db: DbClient;
+  identity: IdentityModule;
+  ledger: Ledger;
+  pluggy: PluggyService;
+  config: ServerConfig;
+}> {
   const config = loadConfig(process.env, overrides);
   const app = Fastify({ logger: false, trustProxy: config.trustProxy });
   const db = await createDb(config.databaseUrl);
-  const auth = createAuth(config.jwtSecret);
+  const identity = createIdentity(db, config.jwtSecret, {
+    now: overrides?.clock ? () => overrides.clock!.now() : undefined,
+  });
   const eventBus = createAiEventBus();
-  const ledger = createLedger(db, eventBus);
+  const ledger = createLedger(db, eventBus, { clock: overrides?.clock });
   const pluggy = createPluggyService({
     db,
     ledger,
     config,
-    eventBus,
     client: overrides?.pluggyClient,
+    clock: overrides?.clock,
   });
 
   if (config.seedDemo && config.demoPassword) {
@@ -57,8 +66,8 @@ export async function createApp(
     timestamp: new Date().toISOString(),
   }));
 
-  await registerApiRoutes(app, { db, ledger, pluggy, auth, config, eventBus });
-  await registerMcpRoute(app, { db, ledger, config });
+  await registerApiRoutes(app, { ledger, pluggy, identity, config, eventBus });
+  await registerMcpRoute(app, { identity, ledger, config });
 
   // Cron diário de segurança do Open Finance (ADR-0007): verifica a cada hora se há contas >23h sem sync
   let dailySyncTimer: NodeJS.Timeout | null = null;
@@ -86,7 +95,7 @@ export async function createApp(
     await db.close();
   });
 
-  return { app, db, ledger, pluggy, config };
+  return { app, db, identity, ledger, pluggy, config };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
