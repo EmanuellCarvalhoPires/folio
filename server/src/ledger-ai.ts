@@ -111,10 +111,14 @@ export function createLedgerAiSeam(deps: LedgerAiDeps) {
 
           if (canUndoDirect && snapshot?.action !== "restore_transaction") {
             const tx = await db.get<Record<string, unknown>>(
-              "SELECT user_corrected, refunded FROM transactions WHERE id = $1",
+              "SELECT user_corrected, classification_edited_by_user, refunded FROM transactions WHERE id = $1",
               [r.entity_id]
             );
-            if (tx && (Number(tx.user_corrected) === 1 || Number(tx.refunded) === 1)) {
+            const classificationOnly = Boolean(snapshot?.classificationOnly);
+            const locked = classificationOnly
+              ? Boolean(tx && (Number(tx.classification_edited_by_user || 0) === 1 || Number(tx.refunded) === 1))
+              : Boolean(tx && (Number(tx.user_corrected) === 1 || Number(tx.refunded) === 1));
+            if (locked) {
               canUndoDirect = false;
               requiresChatReason = "Lançamento corrigido ou estornado por você — pede confirmação no chat do Grok.";
             }
@@ -206,29 +210,63 @@ export function createLedgerAiSeam(deps: LedgerAiDeps) {
             );
             if (currentRow) {
               const current = mapTransaction(currentRow, todayIso);
-              if (current.userCorrected || current.refunded) {
+              const classificationOnly = Boolean(snapshot?.classificationOnly);
+              const locked = classificationOnly
+                ? Boolean(current.classificationEditedByUser || current.refunded)
+                : Boolean(current.userCorrected || current.refunded);
+              if (locked) {
                 throw new LedgerError(
                   "Este lançamento teve correção humana. Confirme o desfazer no chat do Grok.",
                   409,
                   { requiresConfirmationInChat: true }
                 );
               }
-              await tx.run(
-                `UPDATE transactions SET description=$1, amount_cents=$2, date=$3, account_id=$4, category_id=$5, tags_json=$6, is_pix=$7, status=$8, status_manual=$9, ai_modified_at=$10 WHERE id=$11`,
-                [
-                  before.description,
-                  before.amountCents,
-                  before.date,
-                  before.accountId,
-                  before.categoryId ?? null,
-                  JSON.stringify(before.tags ?? []),
-                  before.isPix ? 1 : 0,
-                  before.status ?? "realized",
-                  before.statusManual ? 1 : 0,
-                  before.aiModifiedAt ?? null,
-                  before.id,
-                ]
-              );
+              if (current.source === "open_finance" || classificationOnly) {
+                await tx.run(
+                  `UPDATE transactions SET description=$1, category_id=$2, tags_json=$3, ai_modified_at=$4 WHERE id=$5`,
+                  [
+                    before.description,
+                    before.categoryId ?? null,
+                    JSON.stringify(before.tags ?? []),
+                    before.aiModifiedAt ?? null,
+                    before.id,
+                  ]
+                );
+              } else {
+                await tx.run(
+                  `UPDATE transactions SET description=$1, amount_cents=$2, date=$3, account_id=$4, category_id=$5, tags_json=$6, is_pix=$7, status=$8, status_manual=$9, ai_modified_at=$10 WHERE id=$11`,
+                  [
+                    before.description,
+                    before.amountCents,
+                    before.date,
+                    before.accountId,
+                    before.categoryId ?? null,
+                    JSON.stringify(before.tags ?? []),
+                    before.isPix ? 1 : 0,
+                    before.status ?? "realized",
+                    before.statusManual ? 1 : 0,
+                    before.aiModifiedAt ?? null,
+                    before.id,
+                  ]
+                );
+              }
+
+              if (Array.isArray(snapshot.propagatedBefore)) {
+                for (const prop of snapshot.propagatedBefore as Array<{ id: string; tags: string[] }>) {
+                  const sibRow = await tx.get<Record<string, unknown>>(
+                    "SELECT classification_edited_by_user, refunded FROM transactions WHERE id = $1 AND book_id = $2",
+                    [prop.id, logBookId]
+                  );
+                  if (!sibRow) continue;
+                  if (Number(sibRow.classification_edited_by_user || 0) === 1 || Number(sibRow.refunded || 0) === 1) {
+                    continue;
+                  }
+                  await tx.run("UPDATE transactions SET tags_json=$1 WHERE id=$2", [
+                    JSON.stringify(prop.tags ?? []),
+                    prop.id,
+                  ]);
+                }
+              }
             }
           } else {
             const currentRow = await tx.get<Record<string, unknown>>(

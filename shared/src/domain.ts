@@ -4,6 +4,7 @@ import type {
   InternalTransferScope,
   InvoiceStatus,
   ReserveMode,
+  TagUpdateMode,
   TransactionKind,
   TransactionSource,
   TransactionViewScope,
@@ -156,6 +157,7 @@ export function resolveIncomeCompetenceOffset(tx: {
   kind: TransactionKind;
   date: string;
   description: string;
+  bankDescription?: string | null;
   competenceOffsetMonths?: number | null;
 }): number {
   if (tx.competenceOffsetMonths != null && Number.isFinite(tx.competenceOffsetMonths)) {
@@ -164,7 +166,7 @@ export function resolveIncomeCompetenceOffset(tx: {
   if (tx.kind !== "income") return 0;
   const day = Number(tx.date.slice(8, 10));
   if (!Number.isFinite(day) || day < 1 || day > 10) return 0;
-  const norm = normalizeForMatch(tx.description || "");
+  const norm = normalizeForMatch(tx.bankDescription || tx.description || "");
   return SALARY_COMPETENCE_REGEX.test(norm) ? -1 : 0;
 }
 
@@ -233,9 +235,50 @@ export interface InternalTransferCandidate {
   amountCents: number;
   date: string;
   description: string;
+  bankDescription?: string | null;
   isPix?: boolean;
   source?: TransactionSource;
   internalTransferOverride?: InternalTransferOverride | null;
+}
+
+const SYSTEM_TAG_KEYS = new Set(["open-finance", "open_finance"]);
+
+/**
+ * Normaliza Etiquetas pessoais de um Lançamento: remove espaços extras, duplicatas (case-insensitive)
+ * e marcadores internos de origem ("open-finance" / "open_finance", garantidos via `source`).
+ */
+export function sanitizeUserTags(tags: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const clean = raw.replace(/^#+/, "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (SYSTEM_TAG_KEYS.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * Aplica alteração de Etiquetas conforme o modo (`replace`, `add` ou `remove`), preservando limpeza e unicidade.
+ */
+export function mergeTransactionTags(
+  existing: readonly string[],
+  incoming: readonly string[],
+  mode: TagUpdateMode = "replace"
+): string[] {
+  const base = sanitizeUserTags(existing);
+  const next = sanitizeUserTags(incoming);
+  if (mode === "replace") return next;
+  if (mode === "add") return sanitizeUserTags([...base, ...next]);
+  const removeKeys = new Set(next.map((t) => t.toLowerCase()));
+  return base.filter((t) => !removeKeys.has(t.toLowerCase()));
+}
+
+function getOfficialBankText(tx: Pick<InternalTransferCandidate, "description" | "bankDescription">): string {
+  return tx.bankDescription || tx.description || "";
 }
 
 function normalizeForMatch(value: string): string {
@@ -257,11 +300,11 @@ const OFFSET_SIGNAL_REGEX =
   /\b(reembolso|estorno|devoluc(ao|oes)|reclamac(ao|oes)|cancelad[oa]|debito\s+por\s+divida)\b/;
 
 function hasTransferSignal(tx: InternalTransferCandidate): boolean {
-  return Boolean(tx.isPix) || TRANSFER_SIGNAL_REGEX.test(normalizeForMatch(tx.description || ""));
+  return Boolean(tx.isPix) || TRANSFER_SIGNAL_REGEX.test(normalizeForMatch(getOfficialBankText(tx)));
 }
 
 function hasOffsetSignal(tx: InternalTransferCandidate): boolean {
-  return OFFSET_SIGNAL_REGEX.test(normalizeForMatch(tx.description || ""));
+  return OFFSET_SIGNAL_REGEX.test(normalizeForMatch(getOfficialBankText(tx)));
 }
 
 function diffDaysIso(dateA: string, dateB: string): number {
@@ -309,7 +352,7 @@ export function classifyInternalTransfers(
     if (tx.source !== "open_finance") continue;
     if (accountTypeById.get(tx.accountId) !== "checking") continue;
 
-    const norm = normalizeForMatch(tx.description || "");
+    const norm = normalizeForMatch(getOfficialBankText(tx));
     if (SAME_BANK_BILL_PAYMENT_REGEX.test(norm) || SAME_BANK_RESERVE_INVEST_REGEX.test(norm)) {
       result.set(tx.id, "same_bank");
       continue;

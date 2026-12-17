@@ -2,11 +2,83 @@ import {
   isTransactionNeutralizedInView,
   type Account,
   type Bank,
+  type BankSlug,
   type Category,
   type InternalTransferOverride,
+  type Investment,
+  type InvestmentType,
+  type Reserve,
   type Transaction,
   type TransactionViewScope,
 } from "@folio/shared";
+
+export const INVESTMENT_TYPE_LABELS: Record<InvestmentType, string> = {
+  cdb: "CDB / RDB",
+  tesouro: "Tesouro Direto",
+  lci_lca: "LCI / LCA",
+  acoes: "Ações",
+  fiis: "FIIs",
+  fundos: "Fundos",
+  cripto: "Cripto",
+  outros: "Outros",
+};
+
+export interface BankAllocationPalette {
+  /** Tom principal do banco para a categoria Investimentos. */
+  investment: string;
+  /** Tom similar mais suave para diferenciar Reservas de Investimentos no mesmo banco. */
+  reserve: string;
+}
+
+export const BANK_ALLOCATION_PALETTES: Record<BankSlug, BankAllocationPalette> = {
+  nubank: {
+    investment: "#8B2CE2",
+    reserve: "#C084FC",
+  },
+  itau: {
+    investment: "#EA580C",
+    reserve: "#FDBA74",
+  },
+  picpay: {
+    investment: "#11A85E",
+    reserve: "#6EE7B7",
+  },
+  mp: {
+    investment: "#0089CC",
+    reserve: "#7DD3FC",
+  },
+  custom: {
+    investment: "#0D6E6B",
+    reserve: "#5EEAD4",
+  },
+};
+
+export type AllocationSliceKind = "investment" | "reserve";
+
+export interface AllocationDonutSlice {
+  categoryId: string;
+  bankId: string;
+  bankName: string;
+  kind: AllocationSliceKind;
+  name: string;
+  subtitle: string;
+  color: string;
+  totalCents: number;
+  pct: number;
+}
+
+export interface AllocationDonutInput {
+  banks: readonly Bank[];
+  accounts: readonly Account[];
+  investments: readonly Investment[];
+  reserves: readonly Reserve[];
+  activeBankFilter: string;
+}
+
+export interface AllocationDonutResult {
+  slices: AllocationDonutSlice[];
+  totalCents: number;
+}
 
 export type SortCol = "date" | "description" | "bank" | "mode" | "amount";
 export type SortDir = "asc" | "desc";
@@ -293,8 +365,10 @@ export function buildMonthTableView(input: MonthTableViewInput): MonthTableView 
     if (q) {
       const catName = t.categoryId ? catById.get(t.categoryId)?.name.toLowerCase() || "" : "";
       const bankName = getBankName(t).toLowerCase();
+      const origDesc = (t.bankDescription || "").toLowerCase();
       const match =
         t.description.toLowerCase().includes(q) ||
+        origDesc.includes(q) ||
         catName.includes(q) ||
         bankName.includes(q) ||
         t.tags.some((tg) => tg.toLowerCase().includes(q));
@@ -375,4 +449,136 @@ export function buildMonthTableView(input: MonthTableViewInput): MonthTableView 
     filtered,
     groupedRows,
   };
+}
+
+function parseHexColor(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    return [
+      parseInt(clean[0] + clean[0], 16),
+      parseInt(clean[1] + clean[1], 16),
+      parseInt(clean[2] + clean[2], 16),
+    ];
+  }
+  return null;
+}
+
+function mixHex(baseHex: string, targetHex: string, weight: number, fallback: string): string {
+  const a = parseHexColor(baseHex);
+  const b = parseHexColor(targetHex);
+  if (!a || !b) return fallback;
+  const w = Math.max(0, Math.min(1, weight));
+  const toHex = (n: number) => Math.round(n).toString(16).padStart(2, "0").toUpperCase();
+  const r = a[0] + (b[0] - a[0]) * w;
+  const g = a[1] + (b[1] - a[1]) * w;
+  const bl = a[2] + (b[2] - a[2]) * w;
+  return `#${toHex(r)}${toHex(g)}${toHex(bl)}`;
+}
+
+export function resolveBankAllocationPalette(bank?: Pick<Bank, "slug" | "color"> | null): BankAllocationPalette {
+  if (bank && bank.slug !== "custom" && BANK_ALLOCATION_PALETTES[bank.slug]) {
+    return BANK_ALLOCATION_PALETTES[bank.slug];
+  }
+  if (bank?.color && parseHexColor(bank.color)) {
+    const base = bank.color.trim();
+    return {
+      investment: base,
+      reserve: mixHex(base, "#FFFFFF", 0.46, "#5EEAD4"),
+    };
+  }
+  return BANK_ALLOCATION_PALETTES.custom;
+}
+
+/**
+ * Monta as fatias do gráfico de alocação (categorias "Investimentos" e "Reservas" por Banco),
+ * usando uma paleta harmônica por Banco que distingue Reservas de Investimentos.
+ */
+export function buildAllocationDonut(input: AllocationDonutInput): AllocationDonutResult {
+  const { banks, accounts, investments, reserves, activeBankFilter } = input;
+  if (activeBankFilter === "carteira") {
+    return { slices: [], totalCents: 0 };
+  }
+
+  const bankById = new Map(banks.map((b) => [b.id, b]));
+  const accById = new Map(accounts.map((a) => [a.id, a]));
+  const selectedBank =
+    activeBankFilter !== "todos"
+      ? banks.find((b) => getBankFilterKey(b) === activeBankFilter || b.id === activeBankFilter) ?? null
+      : null;
+
+  if (activeBankFilter !== "todos" && !selectedBank) {
+    return { slices: [], totalCents: 0 };
+  }
+
+  const buckets = new Map<string, { bankId: string; kind: AllocationSliceKind; totalCents: number }>();
+  const addToBucket = (bankId: string, kind: AllocationSliceKind, cents: number) => {
+    if (cents <= 0) return;
+    if (selectedBank && bankId !== selectedBank.id) return;
+    const key = `${bankId}::${kind}`;
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.totalCents += cents;
+    } else {
+      buckets.set(key, { bankId, kind, totalCents: cents });
+    }
+  };
+
+  for (const inv of investments) {
+    addToBucket(inv.bankId, "investment", inv.currentCents);
+  }
+
+  for (const res of reserves) {
+    const acc = accById.get(res.checkingAccountId);
+    if (!acc?.bankId) continue;
+    addToBucket(acc.bankId, "reserve", res.balanceCents);
+  }
+
+  const sorted = Array.from(buckets.values()).sort((a, b) => {
+    if (b.totalCents !== a.totalCents) return b.totalCents - a.totalCents;
+    if (a.kind !== b.kind) return a.kind.localeCompare(b.kind);
+    return a.bankId.localeCompare(b.bankId);
+  });
+
+  const totalCents = sorted.reduce((sum, item) => sum + item.totalCents, 0);
+  if (totalCents <= 0) {
+    return { slices: [], totalCents: 0 };
+  }
+
+  const kindCount = new Map<AllocationSliceKind, number>();
+  for (const item of sorted) {
+    kindCount.set(item.kind, (kindCount.get(item.kind) ?? 0) + 1);
+  }
+
+  const slices: AllocationDonutSlice[] = sorted.map((item) => {
+    const bank = bankById.get(item.bankId) ?? null;
+    const palette = resolveBankAllocationPalette(bank);
+    const color = item.kind === "reserve" ? palette.reserve : palette.investment;
+
+    const baseLabel = item.kind === "reserve" ? "Reservas" : "Investimentos";
+    const bankName = bank?.name ?? "Outros";
+    const hasKindCollision = (kindCount.get(item.kind) ?? 0) > 1;
+    const shortBankTag = bank?.monogram || bankName;
+    const name = hasKindCollision ? `${baseLabel} · ${shortBankTag}` : baseLabel;
+
+    return {
+      categoryId: `${item.bankId}:${item.kind}`,
+      bankId: item.bankId,
+      bankName,
+      kind: item.kind,
+      name,
+      subtitle: bankName,
+      color,
+      totalCents: item.totalCents,
+      pct: Math.round((item.totalCents / totalCents) * 100),
+    };
+  });
+
+  return { slices, totalCents };
 }

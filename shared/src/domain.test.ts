@@ -11,6 +11,8 @@ import {
   computeReserveSixMonthProjection,
   classifyInternalTransfers,
   isTransactionNeutralizedInView,
+  mergeTransactionTags,
+  sanitizeUserTags,
 } from "./domain.js";
 import type { AccountType } from "./types.js";
 
@@ -438,5 +440,37 @@ test("Universal: resolveIncomeCompetenceOffset auto-detecta salário nos dias 1-
       competenceOffsetMonths: 0,
     }),
     0
+  );
+});
+
+test("ADR-0012: sanitizeUserTags/mergeTransactionTags limpam open-finance e classifyInternalTransfers usa bankDescription", () => {
+  assert.deepEqual(
+    sanitizeUserTags(["#Viagem", " open-finance ", "viagem", "open_finance", " trabalho ", ""]),
+    ["Viagem", "trabalho"]
+  );
+  assert.deepEqual(mergeTransactionTags(["fixo"], ["Viagem", "FIXO"], "add"), ["fixo", "Viagem"]);
+  assert.deepEqual(mergeTransactionTags(["fixo", "viagem"], ["fixo"], "remove"), ["viagem"]);
+  assert.deepEqual(mergeTransactionTags(["fixo"], ["novo"], "replace"), ["novo"]);
+
+  const accTypes = new Map<string, AccountType>([["acc_nu", "checking"]]);
+  const scopes = classifyInternalTransfers(
+    [
+      {
+        id: "tx_bill_renamed",
+        accountId: "acc_nu",
+        kind: "expense",
+        amountCents: 150000,
+        date: "2026-12-10",
+        description: "Cartão do mês (renomeado)",
+        bankDescription: "Pagamento de fatura",
+        source: "open_finance",
+      },
+    ],
+    accTypes
+  );
+  assert.equal(
+    scopes.get("tx_bill_renamed"),
+    "same_bank",
+    "Renomear descrição no Open Finance não quebra detecção de Lançamento neutro via bankDescription"
   );
 });

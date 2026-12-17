@@ -430,6 +430,23 @@ async function runMigrations(db: DbClient): Promise<void> {
         await tx.run("CREATE INDEX IF NOT EXISTS idx_recurring_rules_book ON recurring_rules(book_id, active)");
       },
     },
+    {
+      version: 11,
+      name: "011_transaction_classification",
+      up: async (tx) => {
+        if (!(await hasColumn(tx, "transactions", "bank_description"))) {
+          await tx.run("ALTER TABLE transactions ADD COLUMN bank_description TEXT");
+        }
+        if (!(await hasColumn(tx, "transactions", "classification_edited_by_user"))) {
+          await tx.run(
+            "ALTER TABLE transactions ADD COLUMN classification_edited_by_user INTEGER NOT NULL DEFAULT 0"
+          );
+        }
+        await tx.run(
+          "UPDATE transactions SET bank_description = description WHERE source = 'open_finance' AND bank_description IS NULL"
+        );
+      },
+    },
   ];
 
   for (const m of migrations) {

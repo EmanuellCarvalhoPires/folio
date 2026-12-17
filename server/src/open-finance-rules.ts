@@ -641,8 +641,8 @@ export function planRecurringExpenseProjections(params: {
     const qualifiesByKeyword = isKnownKeyword && latest.date >= cutoff45;
     if (!qualifiesByPattern && !qualifiesByKeyword) continue;
 
-    const seriesHash = sha256(`${accountId}:${normKey}`).slice(0, 12);
-    const recGroupId = `rec_of:${accountId}:${seriesHash}`;
+    const recGroupId = computeOpenFinanceRecurrenceGroupId(accountId, latest.description);
+    const seriesHash = recGroupId.slice(`rec_of:${accountId}:`.length);
     const suppressedDate = suppressedByGroupId.get(recGroupId);
     // Se o usuário encerrou esta Recorrência e não houve cobrança real posterior, não reprojeta
     if (suppressedDate && latest.date <= suppressedDate) continue;
@@ -804,4 +804,166 @@ export function classifyExternalPositions(params: {
   }
 
   return { reserves, investments };
+}
+
+// === PROPAGAÇÃO DE ETIQUETAS EM PARCELAMENTOS E RECORRÊNCIAS ===
+
+export interface SeriesTxCandidate {
+  readonly id: string;
+  readonly accountId: string;
+  readonly kind: TransactionKind;
+  readonly description: string;
+  readonly bankDescription?: string | null;
+  readonly amountCents: number;
+  readonly date: string;
+  readonly source?: string;
+  readonly installmentGroupId?: string | null;
+  readonly installmentNumber?: number | null;
+  readonly installmentTotal?: number | null;
+  readonly recurrenceGroupId?: string | null;
+  readonly recurrenceActive?: boolean;
+  readonly tags: readonly string[];
+}
+
+export function computeOpenFinanceRecurrenceGroupId(accountId: string, description: string): string {
+  const normKey = normalizeRecurringKey(description);
+  const seriesHash = sha256(`${accountId}:${normKey}`).slice(0, 12);
+  return `rec_of:${accountId}:${seriesHash}`;
+}
+
+export function normalizeInstallmentBaseKey(desc: string): string {
+  return (desc || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\b(?:parcela|parc\.?)\s*\d{1,2}\s*(?:\/|de)\s*\d{1,2}\b/gi, " ")
+    .replace(/(?:^|[\s\-–—(])\d{1,2}\s*\/\s*\d{1,2}(?=$|[\s\-–—)])/g, " ")
+    .replace(/[\s\-–—/:]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function yearMonthIndex(isoDate: string): number {
+  const y = Number(isoDate.slice(0, 4));
+  const m = Number(isoDate.slice(5, 7));
+  if (!Number.isFinite(y) || !Number.isFinite(m)) return 0;
+  return y * 12 + (m - 1);
+}
+
+/**
+ * Localiza todas as demais ocorrências (meses anteriores e seguintes) da mesma compra parcelada
+ * ou assinatura/recorrência para propagação automática de Etiquetas.
+ */
+export function findSeriesSiblingIds(
+  target: SeriesTxCandidate,
+  candidates: readonly SeriesTxCandidate[]
+): string[] {
+  const siblingIds = new Set<string>();
+  const targetOfficialDesc = target.bankDescription || target.description;
+
+  // 1. Parcelamento explícito (manual/IA)
+  if (target.installmentGroupId) {
+    for (const c of candidates) {
+      if (c.id !== target.id && c.installmentGroupId === target.installmentGroupId) {
+        siblingIds.add(c.id);
+      }
+    }
+  }
+
+  // 2. Parcelamento por metadados (Open Finance: installment_total > 1 sem installment_group_id)
+  if (target.installmentTotal != null && target.installmentTotal > 1) {
+    const baseKey = normalizeInstallmentBaseKey(targetOfficialDesc);
+    if (baseKey.length >= 3) {
+      const targetStartYm =
+        target.installmentNumber != null
+          ? yearMonthIndex(target.date) - (target.installmentNumber - 1)
+          : null;
+      const targetYm = yearMonthIndex(target.date);
+      const amountTol = Math.max(500, Math.round(target.amountCents * 0.15));
+
+      for (const c of candidates) {
+        if (c.id === target.id) continue;
+        if (c.accountId !== target.accountId || c.kind !== target.kind) continue;
+        if (c.installmentTotal !== target.installmentTotal) continue;
+        if (Math.abs(c.amountCents - target.amountCents) > amountTol) continue;
+
+        const cBase = normalizeInstallmentBaseKey(c.bankDescription || c.description);
+        if (cBase !== baseKey) continue;
+
+        if (targetStartYm != null && c.installmentNumber != null) {
+          const cStartYm = yearMonthIndex(c.date) - (c.installmentNumber - 1);
+          if (Math.abs(cStartYm - targetStartYm) > 2) continue;
+        } else {
+          if (Math.abs(yearMonthIndex(c.date) - targetYm) > target.installmentTotal + 2) continue;
+        }
+        siblingIds.add(c.id);
+      }
+    }
+  }
+
+  // 3. Recorrência com recurrenceGroupId explícito (manual/IA, recurring_rules ou Open Finance rec_of:...)
+  if (target.recurrenceGroupId) {
+    const isOfRec = target.recurrenceGroupId.startsWith("rec_of:");
+    for (const c of candidates) {
+      if (c.id === target.id) continue;
+      if (c.recurrenceGroupId === target.recurrenceGroupId) {
+        siblingIds.add(c.id);
+        continue;
+      }
+      if (
+        isOfRec &&
+        c.accountId === target.accountId &&
+        c.kind === target.kind &&
+        c.installmentTotal == null
+      ) {
+        const cGroupId = computeOpenFinanceRecurrenceGroupId(c.accountId, c.bankDescription || c.description);
+        if (cGroupId === target.recurrenceGroupId) {
+          siblingIds.add(c.id);
+        }
+      }
+    }
+  }
+
+  // 4. Recorrência Open Finance a partir de uma cobrança real (sem recurrence_group_id gravado)
+  if (
+    target.source === "open_finance" &&
+    target.installmentTotal == null &&
+    !target.recurrenceGroupId &&
+    !NON_RECURRING_NOISE_REGEX.test(targetOfficialDesc)
+  ) {
+    const normKey = normalizeRecurringKey(targetOfficialDesc);
+    if (normKey.length >= 3) {
+      const expectedRecGroupId = computeOpenFinanceRecurrenceGroupId(target.accountId, targetOfficialDesc);
+      const amountTol = Math.max(500, Math.round(target.amountCents * 0.2));
+      const matched: SeriesTxCandidate[] = [];
+      let hasProjectedSibling = false;
+
+      for (const c of candidates) {
+        if (c.id === target.id) continue;
+        if (c.accountId !== target.accountId || c.kind !== target.kind) continue;
+        if (c.installmentTotal != null) continue;
+
+        if (c.recurrenceGroupId === expectedRecGroupId) {
+          hasProjectedSibling = true;
+          matched.push(c);
+          continue;
+        }
+
+        const cOfficial = c.bankDescription || c.description;
+        if (normalizeRecurringKey(cOfficial) !== normKey) continue;
+        if (Math.abs(c.amountCents - target.amountCents) > amountTol) continue;
+        matched.push(c);
+      }
+
+      if (matched.length > 0) {
+        const distinctMonths = new Set([target.date.slice(0, 7), ...matched.map((m) => m.date.slice(0, 7))]);
+        const isKnown = KNOWN_RECURRING_REGEX.test(targetOfficialDesc) || KNOWN_RECURRING_REGEX.test(normKey);
+        if (hasProjectedSibling || isKnown || distinctMonths.size >= 2) {
+          for (const m of matched) siblingIds.add(m.id);
+        }
+      }
+    }
+  }
+
+  return Array.from(siblingIds);
 }

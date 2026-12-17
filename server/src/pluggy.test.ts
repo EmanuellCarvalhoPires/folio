@@ -403,17 +403,20 @@ describe("Open Finance Brasil (Meu Pluggy — ADR-0007)", () => {
       assert.equal(sync3.json().importedCount, 0);
       assert.equal(sync3.json().updatedCount, 1);
 
-      // 7. Imutabilidade total (ADR-0007): editar, mudar status, estornar ou apagar tx do Open Finance retorna 403
+      // 7. ADR-0007 + ADR-0012: dados bancários imutáveis (403), mas Classificação (descrição, Categoria, Etiquetas) é editável pela IA e pela pessoa
       const importedTx = ov1.transactions.find((t: { source: string }) => t.source === "open_finance");
       assert.ok(importedTx);
+      assert.equal(importedTx.bankDescription, importedTx.description);
+      assert.deepEqual(importedTx.tags, [], "Etiquetas pessoais nascem limpas (sem 'open-finance')");
 
-      const editAttempt = await app.inject({
+      // Alterar valor ou apagar lançamento do Open Finance continua bloqueado (403)
+      const amountEditAttempt = await app.inject({
         method: "PATCH",
         url: `/api/books/${bookId}/transactions/${importedTx.id}`,
         headers: authHeaders,
-        payload: { description: "Tentativa de edição" },
+        payload: { amountCents: 99999 },
       });
-      assert.equal(editAttempt.statusCode, 403);
+      assert.equal(amountEditAttempt.statusCode, 403);
 
       const delAttempt = await app.inject({
         method: "DELETE",
@@ -421,6 +424,157 @@ describe("Open Finance Brasil (Meu Pluggy — ADR-0007)", () => {
         headers: authHeaders,
       });
       assert.equal(delAttempt.statusCode, 403);
+
+      // 7b. IA via MCP classifica lançamento do Open Finance livremente (auto-cria Etiquetas, exige Categoria existente)
+      const mintedMcp = await app.inject({
+        method: "POST",
+        url: "/api/mcp/tokens",
+        headers: authHeaders,
+        payload: { label: "OF Classification Test" },
+      });
+      const mcpHeaders = { authorization: `Bearer ${mintedMcp.json().rawToken}` };
+      const existingCat = ov1.categories[0];
+      assert.ok(existingCat);
+
+      // Categoria inexistente deve falhar
+      const badCatMcp = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: mcpHeaders,
+        payload: {
+          jsonrpc: "2.0",
+          id: 70,
+          method: "tools/call",
+          params: {
+            name: "alterar_lancamento",
+            arguments: { book: bookId, transactionId: importedTx.id, categoryName: "CategoriaQueNaoExisteXYZ" },
+          },
+        },
+      });
+      assert.equal(badCatMcp.json().result.isError, true);
+
+      // IA classifica livremente: descrição legível + Categoria existente + Etiquetas novas (modo padrão 'add')
+      const aiClassify = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: mcpHeaders,
+        payload: {
+          jsonrpc: "2.0",
+          id: 71,
+          method: "tools/call",
+          params: {
+            name: "alterar_lancamento",
+            arguments: {
+              book: bookId,
+              transactionId: importedTx.id,
+              description: "Compra renomeada pela IA",
+              categoryName: existingCat.name,
+              tags: ["mercado", "open-finance"],
+            },
+          },
+        },
+      });
+      assert.equal(aiClassify.json().result.isError, undefined);
+      const aiClassifyData = aiClassify.json().result.structuredContent;
+      assert.equal(aiClassifyData.description, "Compra renomeada pela IA");
+      assert.equal(aiClassifyData.bankDescription, importedTx.description);
+      assert.equal(aiClassifyData.categoryId, existingCat.id);
+      assert.deepEqual(aiClassifyData.tags, ["mercado"]);
+
+      // Modo padrão 'add' preserva etiqueta existente e adiciona nova
+      const aiAddTag = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: mcpHeaders,
+        payload: {
+          jsonrpc: "2.0",
+          id: 72,
+          method: "tools/call",
+          params: {
+            name: "alterar_lancamento",
+            arguments: {
+              book: bookId,
+              transactionId: importedTx.id,
+              tags: ["essencial"],
+            },
+          },
+        },
+      });
+      assert.deepEqual(aiAddTag.json().result.structuredContent.tags, ["mercado", "essencial"]);
+
+      // Desfazer no Log da IA reverte apenas a classificação
+      const undoClassify = await app.inject({
+        method: "POST",
+        url: `/api/ai/logs/${aiAddTag.json().result.structuredContent.logId}/undo`,
+        headers: authHeaders,
+      });
+      assert.equal(undoClassify.statusCode, 200);
+
+      // 7c. Pessoa edita Classificação no Open Finance -> ativa trava de classificação para a IA, mas NÃO trava sync bancário
+      const humanClassify = await app.inject({
+        method: "PATCH",
+        url: `/api/books/${bookId}/transactions/${importedTx.id}`,
+        headers: authHeaders,
+        payload: {
+          description: "Nome editado pela pessoa",
+          categoryId: existingCat.id,
+          tags: ["viagem", "reembolsavel"],
+          tagsMode: "replace",
+        },
+      });
+      assert.equal(humanClassify.statusCode, 200);
+      const classifiedTx = humanClassify.json().transaction;
+      assert.equal(classifiedTx.description, "Nome editado pela pessoa");
+      assert.equal(classifiedTx.bankDescription, importedTx.description);
+      assert.equal(classifiedTx.categoryId, existingCat.id);
+      assert.deepEqual(classifiedTx.tags, ["viagem", "reembolsavel"]);
+      assert.equal(classifiedTx.classificationEditedByUser, true);
+      assert.equal(classifiedTx.userCorrected, false, "Não deve travar futuras sincronizações bancárias");
+
+      // Agora a IA precisa de confirmedInChat=true para mexer na classificação
+      const aiBlockedAfterHuman = await app.inject({
+        method: "POST",
+        url: "/mcp",
+        headers: mcpHeaders,
+        payload: {
+          jsonrpc: "2.0",
+          id: 73,
+          method: "tools/call",
+          params: {
+            name: "alterar_lancamento",
+            arguments: { book: bookId, transactionId: importedTx.id, tags: ["nova"] },
+          },
+        },
+      });
+      assert.equal(aiBlockedAfterHuman.json().result.isError, true);
+      assert.match(aiBlockedAfterHuman.json().result.content[0].text, /requiresConfirmationInChat/);
+
+      // Novo sync do Open Finance atualiza valor/status do banco preservando descrição, Categoria e Etiquetas da pessoa!
+      const rawBankTx = fakeState.txsByAccount.pg_acc_checking_1.find(
+        (t) => importedTx.externalId === `pluggy_tx:${t.id}`
+      );
+      if (rawBankTx) {
+        rawBankTx.description = "Descricao Oficial Atualizada Banco";
+        const syncAfterClassify = await app.inject({
+          method: "POST",
+          url: "/api/open-finance/sync",
+          headers: authHeaders,
+          payload: {},
+        });
+        assert.equal(syncAfterClassify.statusCode, 200);
+        const ovAfterResync = (
+          await app.inject({
+            method: "GET",
+            url: `/api/books/${bookId}/overview?year=2026&month=12`,
+            headers: authHeaders,
+          })
+        ).json();
+        const syncedTx = ovAfterResync.transactions.find((t: { id: string }) => t.id === importedTx.id);
+        assert.equal(syncedTx.description, "Nome editado pela pessoa", "Sync preserva descrição editada");
+        assert.equal(syncedTx.bankDescription, "Descricao Oficial Atualizada Banco", "Sync atualiza bankDescription");
+        assert.equal(syncedTx.categoryId, existingCat.id, "Sync preserva Categoria");
+        assert.deepEqual(syncedTx.tags, ["viagem", "reembolsavel"], "Sync preserva Etiquetas");
+      }
 
       // 8. Registra Webhook e testa recepção autenticada vs recusada
       const regWh = await app.inject({
@@ -748,12 +902,12 @@ describe("Open Finance Brasil (Meu Pluggy — ADR-0007)", () => {
       assert.equal(toggleRes.json().transaction.internalTransferOverride, "internal");
       assert.equal(toggleRes.json().transaction.internalTransferScope, "cross_bank");
 
-      // Edição de descrição/valor continua bloqueada (403)
+      // Edição de dados bancários (valor/data/conta) continua bloqueada (403 — ADR-0007/ADR-0012)
       const blockedEdit = await app.inject({
         method: "PATCH",
         url: `/api/books/${bookId}/transactions/${externalPixTx.id}`,
         headers: authHeaders,
-        payload: { description: "Tentativa" },
+        payload: { amountCents: 12345 },
       });
       assert.equal(blockedEdit.statusCode, 403);
 

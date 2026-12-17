@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { AlertTriangle, Download, Lock, Pencil, Repeat, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
-import { formatBRL, type Account, type Bank, type Book, type Category, type Transaction } from "@folio/shared";
+import React, { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Check, Download, Lock, Pencil, Plus, Repeat, RotateCcw, Sparkles, Tag, Trash2, X } from "lucide-react";
+import { formatBRL, sanitizeUserTags, type Account, type Bank, type Book, type Category, type Transaction } from "@folio/shared";
 import { api, downloadCsv } from "../api/client";
 import { useApp } from "../context/AppContext";
 import { BANK_STYLES } from "./BankCard";
@@ -379,8 +379,87 @@ export function TransactionDetailModal({
   onEdit: () => void;
   onClose: () => void;
 }) {
-  const { activeBookId, refresh, showToast } = useApp();
+  const { activeBookId, overview, refresh, showToast } = useApp();
   const [busy, setBusy] = useState(false);
+  const [savingClass, setSavingClass] = useState(false);
+  const [classError, setClassError] = useState<string | null>(null);
+
+  const isOF = tx.source === "open_finance";
+  const initialTags = useMemo(() => sanitizeUserTags(tx.tags), [tx.tags]);
+  const [description, setDescription] = useState(tx.description);
+  const [categoryId, setCategoryId] = useState(tx.categoryId || "");
+  const [selectedTags, setSelectedTags] = useState<string[]>(initialTags);
+  const [tagDraft, setTagDraft] = useState("");
+
+  useEffect(() => {
+    setDescription(tx.description);
+    setCategoryId(tx.categoryId || "");
+    setSelectedTags(sanitizeUserTags(tx.tags));
+    setTagDraft("");
+    setClassError(null);
+  }, [tx.id, tx.description, tx.categoryId, tx.tags]);
+
+  const categories = overview?.categories ?? [];
+  const bookTags = overview?.tags ?? [];
+  const activeCategory = categories.find((c) => c.id === categoryId) ?? category;
+  const bankOriginalDesc = isOF ? tx.bankDescription || tx.description : null;
+
+  const isClassificationDirty =
+    (isOF && description.trim() !== tx.description) ||
+    (categoryId || null) !== (tx.categoryId || null) ||
+    selectedTags.length !== initialTags.length ||
+    selectedTags.some((t, i) => t.toLowerCase() !== (initialTags[i] || "").toLowerCase());
+
+  const suggestedTags = bookTags
+    .map((t) => t.name)
+    .filter((name) => !selectedTags.some((s) => s.toLowerCase() === name.toLowerCase()));
+
+  const handleAddTag = (raw?: string) => {
+    const candidate = (raw ?? tagDraft).replace(/^#+/, "").trim();
+    if (!candidate) return;
+    setSelectedTags((prev) => sanitizeUserTags([...prev, candidate]));
+    if (!raw) setTagDraft("");
+  };
+
+  const handleRemoveTag = (tagToRemove: string) => {
+    setSelectedTags((prev) => prev.filter((t) => t.toLowerCase() !== tagToRemove.toLowerCase()));
+  };
+
+  const handleSaveClassification = async () => {
+    if (isOF && !description.trim()) {
+      setClassError("Informe uma descrição válida.");
+      return;
+    }
+    setSavingClass(true);
+    setClassError(null);
+    try {
+      const finalTags = tagDraft.trim() ? sanitizeUserTags([...selectedTags, tagDraft]) : selectedTags;
+      const payload: Record<string, unknown> = {
+        categoryId: categoryId || null,
+        tags: finalTags,
+        tagsMode: "replace",
+      };
+      if (isOF) {
+        payload.description = description.trim();
+      }
+      const res = await api.updateTransaction(activeBookId, tx.id, payload);
+      await refresh();
+      setSelectedTags(finalTags);
+      setTagDraft("");
+      const prop = res.propagatedCount ?? 0;
+      showToast({
+        text:
+          prop > 0
+            ? `Classificação atualizada · etiqueta replicada em +${prop} ${prop === 1 ? "mês" : "meses"} da mesma série`
+            : "Classificação atualizada",
+      });
+      onClose();
+    } catch (err) {
+      setClassError(err instanceof Error ? err.message : "Erro ao salvar classificação.");
+    } finally {
+      setSavingClass(false);
+    }
+  };
 
   const handleRefund = async () => {
     setBusy(true);
@@ -432,47 +511,218 @@ export function TransactionDetailModal({
     }
   };
 
+  const aiLockedForClassification = Boolean(tx.classificationEditedByUser || tx.refunded);
+  const aiLockedForFinancial = Boolean(tx.userCorrected || tx.refunded);
+
   return (
     <ModalShell title="Detalhe do lançamento" subtitle={`${tx.date.split("-").reverse().join("/")} · ${account?.name || "Conta"}`} onClose={onClose}>
       <div className="space-y-4">
         <div className="p-4 rounded-xl bg-folio-elevated border border-folio-line flex items-center justify-between gap-3">
-          <div>
-            <div className={`text-base font-bold text-folio-text ${tx.refunded ? "line-through opacity-65" : ""}`}>{tx.description}</div>
+          <div className="min-w-0">
+            <div className={`text-base font-bold text-folio-text truncate ${tx.refunded ? "line-through opacity-65" : ""}`}>
+              {isOF ? description || tx.description : tx.description}
+            </div>
             <div className="flex flex-wrap items-center gap-2 mt-1.5">
-              {category && <span className="text-xs font-semibold text-folio-text-sec">{category.name}</span>}
+              {activeCategory && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-folio-text-sec">
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: activeCategory.color }} />
+                  {activeCategory.name}
+                </span>
+              )}
               {bank && <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-folio-subtle text-folio-text-sec">{bank.name}</span>}
+              {isOF && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-folio-subtle text-folio-muted">
+                  <Lock className="w-2.5 h-2.5" />
+                  Open Finance
+                </span>
+              )}
               {tx.installmentTotal && <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-folio-subtle text-folio-muted">Parcela {tx.installmentNumber}/{tx.installmentTotal}</span>}
               {tx.recurrenceActive && <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-folio-accent-soft text-folio-accent-text">Recorrente</span>}
               {tx.refunded && <StatusBadge kind="estornado" />}
             </div>
           </div>
-          <div className={`text-xl font-bold tabular-nums ${tx.kind === "income" ? "text-folio-receita" : tx.kind === "expense" ? "text-folio-despesa" : "text-folio-text"} ${tx.refunded ? "line-through opacity-60" : ""}`}>
+          <div className={`text-xl font-bold tabular-nums shrink-0 ${tx.kind === "income" ? "text-folio-receita" : tx.kind === "expense" ? "text-folio-despesa" : "text-folio-text"} ${tx.refunded ? "line-through opacity-60" : ""}`}>
             {tx.kind === "income" ? "+ " : tx.kind === "expense" ? "- " : ""}{formatBRL(tx.amountCents)}
           </div>
         </div>
 
-        {/* Status IA / Trava humana (ADR-0005) */}
-        <div className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${tx.userCorrected ? "bg-folio-subtle border-folio-line text-folio-text-sec" : "bg-folio-ia-soft border-folio-ia/30 text-folio-ia"}`}>
-          {tx.userCorrected ? <Lock className="w-4 h-4 shrink-0 mt-0.5" /> : <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />}
+        {/* Classificação inline (ADR-0012): Categoria e Etiquetas em todos os lançamentos + Descrição no Open Finance */}
+        <div className="p-4 rounded-xl bg-folio-surface border border-folio-line space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-folio-text uppercase tracking-wide">
+              <Tag className="w-3.5 h-3.5 text-folio-accent-text" />
+              Classificação
+            </span>
+            {isOF && (
+              <span className="text-[11px] text-folio-muted">Valor, data e conta são imutáveis</span>
+            )}
+          </div>
+
+          {isOF && (
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="text-xs font-semibold text-folio-text-sec">Descrição</label>
+                {bankOriginalDesc && description.trim() !== bankOriginalDesc && (
+                  <button
+                    type="button"
+                    onClick={() => setDescription(bankOriginalDesc)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-folio-accent-text hover:underline cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Restaurar do banco
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="w-full h-10 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text"
+                placeholder="Nome legível do lançamento"
+              />
+              {bankOriginalDesc && description.trim() !== bankOriginalDesc && (
+                <div className="text-[11px] text-folio-muted mt-1 truncate" title={bankOriginalDesc}>
+                  Original do banco: <span className="font-medium text-folio-text-sec">{bankOriginalDesc}</span>
+                </div>
+              )}
+            </div>
+          )}
+
           <div>
-            <div className="font-bold">{tx.userCorrected ? "Trava IA ativa (corrigido por você)" : tx.aiCreated ? "Criado pelo Grok Bot" : "Disponível para ajustes da IA"}</div>
+            <label className="block text-xs font-semibold text-folio-text-sec mb-1">Categoria</label>
+            <select
+              value={categoryId}
+              onChange={(e) => setCategoryId(e.target.value)}
+              className="w-full h-10 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-sm text-folio-text"
+            >
+              <option value="">Sem categoria</option>
+              {categories.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-folio-text-sec mb-1">Etiquetas</label>
+            {selectedTags.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 mb-2">
+                {selectedTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-folio-accent-soft text-folio-accent-text"
+                  >
+                    #{tag}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveTag(tag)}
+                      aria-label={`Remover etiqueta ${tag}`}
+                      className="hover:opacity-75 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={tagDraft}
+                onChange={(e) => setTagDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddTag();
+                  }
+                }}
+                placeholder="Nova etiqueta (Enter para adicionar)"
+                className="flex-1 h-9 px-3 rounded-lg bg-folio-elevated border border-folio-line-strong text-xs text-folio-text"
+              />
+              <button
+                type="button"
+                onClick={() => handleAddTag()}
+                disabled={!tagDraft.trim()}
+                className="folio-btn h-9 px-3 bg-folio-subtle hover:bg-folio-line text-folio-text text-xs disabled:opacity-45"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Adicionar
+              </button>
+            </div>
+            {suggestedTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                <span className="text-[11px] text-folio-muted">Sugestões:</span>
+                {suggestedTags.slice(0, 8).map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => handleAddTag(tag)}
+                    className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-folio-subtle hover:bg-folio-accent-soft hover:text-folio-accent-text text-folio-text-sec transition cursor-pointer"
+                  >
+                    +{tag}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {classError && (
+            <div className="p-2.5 rounded-lg bg-folio-despesa-soft text-folio-despesa text-xs font-semibold flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>{classError}</span>
+            </div>
+          )}
+
+          {(isClassificationDirty || tagDraft.trim().length > 0) && (
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                disabled={savingClass}
+                onClick={handleSaveClassification}
+                className="folio-btn px-4 py-2 bg-folio-accent hover:bg-folio-accent-hover text-folio-on-accent text-xs"
+              >
+                <Check className="w-3.5 h-3.5" />
+                {savingClass ? "Salvando..." : "Salvar classificação"}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Status IA / Trava humana (ADR-0005 + ADR-0012) */}
+        <div className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${(isOF ? aiLockedForClassification : aiLockedForFinancial) ? "bg-folio-subtle border-folio-line text-folio-text-sec" : "bg-folio-ia-soft border-folio-ia/30 text-folio-ia"}`}>
+          {(isOF ? aiLockedForClassification : aiLockedForFinancial) ? <Lock className="w-4 h-4 shrink-0 mt-0.5" /> : <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />}
+          <div>
+            <div className="font-bold">
+              {isOF
+                ? aiLockedForClassification
+                  ? "Classificação protegida (editada por você)"
+                  : "Classificação aberta para a IA (Open Finance)"
+                : aiLockedForFinancial
+                  ? "Trava IA ativa (corrigido por você)"
+                  : tx.aiCreated
+                    ? "Criado pelo Grok Bot"
+                    : "Disponível para classificação da IA"}
+            </div>
             <div className="opacity-85 mt-0.5">
-              {tx.userCorrected
-                ? "Alterar, apagar ou desfazer via Grok Bot pede confirmação explícita no chat."
-                : "A IA pode ajustar este lançamento com registro no Log da IA e opção de desfazer."}
+              {isOF
+                ? aiLockedForClassification
+                  ? "Dados bancários seguem sincronizando; alterar classificação via Grok Bot pede confirmação explícita no chat."
+                  : "O Grok Bot pode ajustar descrição, Categoria e Etiquetas (com Desfazer no Log da IA) sem mexer nos dados bancários."
+                : aiLockedForFinancial
+                  ? "Alterar, apagar ou desfazer via Grok Bot pede confirmação explícita no chat."
+                  : "A IA pode classificar este lançamento (Categoria e Etiquetas) com registro no Log da IA e opção de desfazer."}
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-folio-line">
           <div className="flex flex-wrap gap-2">
-            {tx.source !== "open_finance" && account?.type === "card" && (
+            {!isOF && account?.type === "card" && (
               <button type="button" disabled={busy} onClick={handleRefund} className="folio-btn px-3 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
                 <RotateCcw className="w-3.5 h-3.5" />
                 {tx.refunded ? "Desfazer estorno" : "Estornar"}
               </button>
             )}
-            {tx.source !== "open_finance" && tx.installmentGroupId && (
+            {!isOF && tx.installmentGroupId && (
               <button type="button" disabled={busy} onClick={handleSettle} className="folio-btn px-3 py-2 bg-folio-surface border border-folio-line-strong text-folio-text text-xs">
                 Quitar o resto
               </button>
@@ -484,7 +734,7 @@ export function TransactionDetailModal({
             )}
           </div>
 
-          {tx.source !== "open_finance" && (
+          {!isOF && (
             <div className="flex items-center gap-2">
               <button type="button" disabled={busy} onClick={handleDelete} className="folio-btn px-3.5 py-2 bg-folio-despesa-soft text-folio-despesa text-xs">
                 <Trash2 className="w-3.5 h-3.5" />

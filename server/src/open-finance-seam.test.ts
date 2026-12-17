@@ -437,4 +437,253 @@ describe("Seam Open Finance ↔ Ledger (applyOpenFinanceSync + inspectOpenFinanc
       await db.close();
     }
   });
+
+  it("propaga Etiquetas para meses anteriores e seguintes em Parcelamentos e Recorrências (manual, Open Finance e sync futuro) com Desfazer da IA", async () => {
+    const clock = createFakeClock("2026-12-15T10:00:00.000Z");
+    const db = await createDb("sqlite::memory:");
+    const eventBus = createAiEventBus();
+    const ledger = createLedger(db, eventBus, { clock });
+
+    try {
+      const userId = newId("usr");
+      await db.run(
+        "INSERT INTO users (id, name, email, password_hash, theme, created_at) VALUES ($1,$2,$3,$4,'dark',$5)",
+        [userId, "Series Test", "series@folio.test", hashPassword("Test1234!"), "2026-12-01T00:00:00Z"]
+      );
+      const book = await ledger.createBook(userId, { name: "Pessoal", type: "individual", color: "#0D6E6B" });
+      const bank = await ledger.createBank(userId, book.id, {
+        name: "Nubank",
+        slug: "nubank",
+        monogram: "Nu",
+        color: "#6A11B3",
+      });
+      const card = await ledger.createAccount(userId, book.id, {
+        name: "Nubank Cartão",
+        type: "card",
+        bankId: bank.id,
+        balanceCents: 0,
+        limitCents: 500_000,
+        closingDay: 10,
+        dueDay: 17,
+      });
+
+      // 1. Parcelamento manual (3x)
+      const manualInst = await ledger.createTransaction(userId, book.id, {
+        accountId: card.id,
+        kind: "expense",
+        description: "Monitor 4K",
+        amountCents: 90_000,
+        date: "2026-11-05",
+        installments: 3,
+      });
+      assert.equal(manualInst.createdCount, 3);
+      const novManual = (await ledger.getOverview(userId, book.id, 2026, 11)).transactions.find((t) =>
+        t.description.includes("Monitor 4K")
+      )!;
+      const dezManual = (await ledger.getOverview(userId, book.id, 2026, 12)).transactions.find((t) =>
+        t.description.includes("Monitor 4K")
+      )!;
+      assert.ok(novManual && dezManual);
+
+      // Adiciona etiqueta na parcela 2/3 (dezembro) -> propaga para 1/3 (nov) e 3/3 (jan)
+      const manualUpd = await ledger.updateTransaction(
+        userId,
+        book.id,
+        dezManual.id,
+        { tags: ["escritorio"], tagsMode: "add" },
+        { kind: "human" }
+      );
+      assert.equal(manualUpd.propagatedCount, 2);
+      const novAfter = (await ledger.getOverview(userId, book.id, 2026, 11)).transactions.find((t) => t.id === novManual.id)!;
+      const janManual = (await ledger.getOverview(userId, book.id, 2027, 1)).transactions.find((t) =>
+        t.description.includes("Monitor 4K")
+      )!;
+      assert.deepEqual(novAfter.tags, ["escritorio"]);
+      assert.deepEqual(janManual.tags, ["escritorio"]);
+
+      // 2. Open Finance: Parcelamento (5/10, 6/10, 7/10) + outra compra diferente + Recorrência (Google One)
+      await ledger.applyOpenFinanceSync({
+        userId,
+        syncedAt: "2026-12-15T10:00:00.000Z",
+        accounts: [
+          {
+            bookId: book.id,
+            accountId: card.id,
+            externalAccountId: "pg_card_series",
+            externalAccountName: "Nubank Cartão",
+            reportedBalanceCents: 0,
+            transactions: [
+              {
+                externalId: "pluggy_tx:ml_5",
+                date: "2026-11-01",
+                description: "Mercadolivre*Novalide 5/10",
+                amountCents: 62_999,
+                direction: "debit",
+                status: "posted",
+                isPix: false,
+                cardMeta: { installmentNumber: 5, installmentTotal: 10 },
+              },
+              {
+                externalId: "pluggy_tx:ml_6",
+                date: "2026-12-01",
+                description: "Mercadolivre*Novalide 6/10",
+                amountCents: 62_999,
+                direction: "debit",
+                status: "pending",
+                isPix: false,
+                cardMeta: { installmentNumber: 6, installmentTotal: 10 },
+              },
+              {
+                externalId: "pluggy_tx:ml_7",
+                date: "2027-01-01",
+                description: "Mercadolivre*Novalide 7/10",
+                amountCents: 62_999,
+                direction: "debit",
+                status: "pending",
+                isPix: false,
+                cardMeta: { installmentNumber: 7, installmentTotal: 10 },
+              },
+              {
+                externalId: "pluggy_tx:ml_other",
+                date: "2026-12-01",
+                description: "Mercadolivre*Roland 5/10",
+                amountCents: 24_554,
+                direction: "debit",
+                status: "pending",
+                isPix: false,
+                cardMeta: { installmentNumber: 5, installmentTotal: 10 },
+              },
+              {
+                externalId: "pluggy_tx:g1_nov",
+                date: "2026-11-03",
+                description: "Google Google*One 01m",
+                amountCents: 9_699,
+                direction: "debit",
+                status: "posted",
+                isPix: false,
+              },
+              {
+                externalId: "pluggy_tx:g1_dez",
+                date: "2026-12-03",
+                description: "Google Google*One 01m",
+                amountCents: 9_699,
+                direction: "debit",
+                status: "posted",
+                isPix: false,
+              },
+            ],
+            projectRecurrences: true,
+          },
+        ],
+      });
+
+      const ofNov = await ledger.getOverview(userId, book.id, 2026, 11);
+      const ofDez = await ledger.getOverview(userId, book.id, 2026, 12);
+      const ofJan = await ledger.getOverview(userId, book.id, 2027, 1);
+      const ml5 = ofNov.transactions.find((t) => t.externalId === "pluggy_tx:ml_5")!;
+      const ml6 = ofDez.transactions.find((t) => t.externalId === "pluggy_tx:ml_6")!;
+      const ml7 = ofJan.transactions.find((t) => t.externalId === "pluggy_tx:ml_7")!;
+      const mlOther = ofDez.transactions.find((t) => t.externalId === "pluggy_tx:ml_other")!;
+      const g1Dez = ofDez.transactions.find((t) => t.externalId === "pluggy_tx:g1_dez")!;
+      const g1Nov = ofNov.transactions.find((t) => t.externalId === "pluggy_tx:g1_nov")!;
+      const g1JanProj = ofJan.transactions.find((t) => t.externalId?.startsWith("pluggy_rec:"))!;
+      assert.ok(ml5 && ml6 && ml7 && mlOther && g1Dez && g1Nov && g1JanProj);
+
+      // IA adiciona etiqueta em ml6 -> propaga para ml5 (mês anterior) e ml7 (mês seguinte), mas NÃO para mlOther
+      const aiProp = await ledger.updateTransaction(
+        userId,
+        book.id,
+        ml6.id,
+        { tags: ["equipamento"], tagsMode: "add" },
+        { kind: "ai", toolName: "alterar_lancamento" }
+      );
+      assert.equal(aiProp.propagatedCount, 2);
+      assert.deepEqual(
+        (await ledger.getOverview(userId, book.id, 2026, 11)).transactions.find((t) => t.id === ml5.id)!.tags,
+        ["equipamento"]
+      );
+      assert.deepEqual(
+        (await ledger.getOverview(userId, book.id, 2027, 1)).transactions.find((t) => t.id === ml7.id)!.tags,
+        ["equipamento"]
+      );
+      assert.deepEqual(
+        (await ledger.getOverview(userId, book.id, 2026, 12)).transactions.find((t) => t.id === mlOther.id)!.tags,
+        []
+      );
+
+      // Desfazer no Log da IA reverte ml6 E também os irmãos ml5 e ml7
+      await ledger.undoAiLog(userId, aiProp.logId!);
+      assert.deepEqual(
+        (await ledger.getOverview(userId, book.id, 2026, 11)).transactions.find((t) => t.id === ml5.id)!.tags,
+        []
+      );
+      assert.deepEqual(
+        (await ledger.getOverview(userId, book.id, 2027, 1)).transactions.find((t) => t.id === ml7.id)!.tags,
+        []
+      );
+
+      // Pessoa adiciona etiqueta em ml6 e em g1Dez (Recorrência Open Finance) -> propaga para passados e projetados futuros
+      const humanMl = await ledger.updateTransaction(
+        userId,
+        book.id,
+        ml6.id,
+        { tags: ["setup"], tagsMode: "replace" },
+        { kind: "human" }
+      );
+      assert.equal(humanMl.propagatedCount, 2);
+
+      const humanRec = await ledger.updateTransaction(
+        userId,
+        book.id,
+        g1Dez.id,
+        { tags: ["nuvem"], tagsMode: "replace" },
+        { kind: "human" }
+      );
+      assert.ok((humanRec.propagatedCount ?? 0) >= 2, "Deve propagar para cobrança anterior (nov) e projeções futuras");
+      assert.deepEqual(
+        (await ledger.getOverview(userId, book.id, 2026, 11)).transactions.find((t) => t.id === g1Nov.id)!.tags,
+        ["nuvem"]
+      );
+      assert.ok(
+        (await ledger.getOverview(userId, book.id, 2027, 1)).transactions
+          .find((t) => t.id === g1JanProj.id)!
+          .tags.includes("nuvem")
+      );
+
+      // Novo sync futuro traz parcela 8/10 -> herda automaticamente a etiqueta "setup"
+      await ledger.applyOpenFinanceSync({
+        userId,
+        syncedAt: "2027-02-02T10:00:00.000Z",
+        accounts: [
+          {
+            bookId: book.id,
+            accountId: card.id,
+            externalAccountId: "pg_card_series",
+            externalAccountName: "Nubank Cartão",
+            reportedBalanceCents: 0,
+            transactions: [
+              {
+                externalId: "pluggy_tx:ml_8",
+                date: "2027-02-01",
+                description: "Mercadolivre*Novalide 8/10",
+                amountCents: 62_999,
+                direction: "debit",
+                status: "pending",
+                isPix: false,
+                cardMeta: { installmentNumber: 8, installmentTotal: 10 },
+              },
+            ],
+            projectRecurrences: false,
+          },
+        ],
+      });
+      const ml8 = (await ledger.getOverview(userId, book.id, 2027, 2)).transactions.find(
+        (t) => t.externalId === "pluggy_tx:ml_8"
+      )!;
+      assert.ok(ml8);
+      assert.deepEqual(ml8.tags, ["setup"], "Parcela futura importada no sync herda automaticamente a etiqueta da série");
+    } finally {
+      await db.close();
+    }
+  });
 });

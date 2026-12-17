@@ -37,17 +37,7 @@ import {
   MONTHS_SHORT,
   shiftCycleKey,
 } from "../domain/bankDetailView";
-
-const INVESTMENT_TYPE_LABELS: Record<InvestmentType, string> = {
-  cdb: "CDB / RDB",
-  tesouro: "Tesouro Direto",
-  lci_lca: "LCI / LCA",
-  acoes: "Ações",
-  fiis: "FIIs",
-  fundos: "Fundos",
-  cripto: "Cripto",
-  outros: "Outros",
-};
+import { INVESTMENT_TYPE_LABELS } from "../domain/monthView";
 
 type BankPanel =
   | { kind: "card"; cardId: string }

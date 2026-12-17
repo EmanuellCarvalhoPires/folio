@@ -2,7 +2,9 @@ import {
   classifyInternalTransfers,
   computeInvoiceCycleKey,
   isTransactionNeutralizedInView,
+  mergeTransactionTags,
   resolveIncomeCompetenceOffset,
+  sanitizeUserTags,
   shiftYearMonth,
   type Account,
   type Bank,
@@ -22,6 +24,7 @@ import {
   type Reserve,
   type ReserveMode,
   type Tag,
+  type TagUpdateMode,
   type Transaction,
   type TransactionSource,
   type TransactionStatus,
@@ -30,7 +33,7 @@ import type { DbClient, DbExecutor } from "./db.js";
 import { newId, type AiEventBus } from "./auth.js";
 import { createLedgerOpenFinanceSeam } from "./ledger-open-finance.js";
 import { createLedgerAiSeam } from "./ledger-ai.js";
-import type { ClockPort } from "./open-finance-rules.js";
+import { findSeriesSiblingIds, type ClockPort } from "./open-finance-rules.js";
 import {
   addMonthsIso,
   assertAccountInBook,
@@ -39,6 +42,7 @@ import {
   assertCategoryInBook,
   computeBookState,
   computeKpiTotals,
+  ensureTagsInBook,
   formatBRLShort,
   getTodayIso,
   LedgerError,
@@ -689,7 +693,6 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
       const isAi = actor.kind === "ai";
       const installments = isAi ? 1 : input.installments ?? 1;
       const recurring = isAi ? false : Boolean(input.recurring);
-      const tags = input.tags ?? [];
       const isPix = Boolean(input.isPix);
       const now = new Date().toISOString();
       const todayIso = getTodayIso();
@@ -704,6 +707,7 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
           categoryId: input.categoryId,
           categoryName: input.categoryName,
         });
+        const tags = await ensureTagsInBook(tx, bookId, input.tags ?? []);
 
         const created: Transaction[] = [];
         const source: TransactionSource = isAi ? "ai" : "manual";
@@ -875,16 +879,19 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
       txId: string,
       patch: {
         description?: string;
+        restoreBankDescription?: boolean;
         amountCents?: number;
         date?: string;
         accountId?: string;
         categoryId?: string | null;
+        categoryName?: string | null;
         tags?: string[];
+        tagsMode?: TagUpdateMode;
         isPix?: boolean;
         status?: TransactionStatus;
       },
       actor: Actor = { kind: "human" }
-    ): Promise<{ transaction: Transaction; logId?: string; summary?: string }> {
+    ): Promise<{ transaction: Transaction; propagatedCount?: number; logId?: string; summary?: string }> {
       const isAi = actor.kind === "ai";
       const now = new Date().toISOString();
       const todayIso = getTodayIso();
@@ -895,22 +902,145 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
           "SELECT * FROM transactions WHERE id = $1 AND book_id = $2",
           [txId, bookId]
         );
+
+        // Suporte a ocorrências virtuais de recurring_rules (`vrec_<ruleId>_YYYY-MM`)
+        if (!existingRow && txId.startsWith("vrec_") && txId.length > 13) {
+          const ym = txId.slice(-7);
+          const ruleId = txId.slice(5, -8);
+          const ruleRow = await tx.get<Record<string, unknown>>(
+            "SELECT * FROM recurring_rules WHERE id = $1 AND book_id = $2",
+            [ruleId, bookId]
+          );
+          if (!ruleRow) throw new LedgerError("Lançamento não encontrado neste livro.", 404);
+
+          const prevRuleTags = sanitizeUserTags(JSON.parse(String(ruleRow.tags_json || "[]")) as string[]);
+          let nextCategoryId: string | null = ruleRow.category_id ? String(ruleRow.category_id) : null;
+          if (patch.categoryId !== undefined) {
+            if (patch.categoryId === null || patch.categoryId === "") {
+              nextCategoryId = null;
+            } else {
+              await assertCategoryInBook(tx, bookId, patch.categoryId);
+              nextCategoryId = patch.categoryId;
+            }
+          } else if (patch.categoryName !== undefined) {
+            if (patch.categoryName === null || patch.categoryName.trim() === "") {
+              nextCategoryId = null;
+            } else {
+              nextCategoryId = await resolveCategoryByRef(
+                tx,
+                bookId,
+                { categoryName: patch.categoryName },
+                { strict: true }
+              );
+            }
+          }
+          const nextDesc = patch.description?.trim() ? patch.description.trim() : String(ruleRow.description);
+          const nextTags =
+            patch.tags !== undefined
+              ? await ensureTagsInBook(
+                  tx,
+                  bookId,
+                  mergeTransactionTags(prevRuleTags, patch.tags, patch.tagsMode ?? "replace")
+                )
+              : prevRuleTags;
+
+          await tx.run(
+            "UPDATE recurring_rules SET description=$1, category_id=$2, tags_json=$3 WHERE id=$4 AND book_id=$5",
+            [nextDesc, nextCategoryId, JSON.stringify(nextTags), ruleId, bookId]
+          );
+
+          const prevKeys = new Set(prevRuleTags.map((t) => t.toLowerCase()));
+          const addedTags = nextTags.filter((t) => !prevKeys.has(t.toLowerCase()));
+          let propagatedCount = 0;
+          if (addedTags.length > 0) {
+            const linkedRows = await tx.query<Record<string, unknown>>(
+              "SELECT * FROM transactions WHERE book_id = $1 AND recurrence_group_id = $2",
+              [bookId, ruleId]
+            );
+            for (const lr of linkedRows) {
+              const sib = mapTransaction(lr, todayIso);
+              const merged = mergeTransactionTags(sib.tags, addedTags, "add");
+              if (merged.length !== sib.tags.length) {
+                await tx.run(
+                  isAi
+                    ? "UPDATE transactions SET tags_json=$1, ai_modified_at=$2 WHERE id=$3"
+                    : "UPDATE transactions SET tags_json=$1, classification_edited_by_user=1 WHERE id=$2",
+                  isAi ? [JSON.stringify(merged), now, sib.id] : [JSON.stringify(merged), sib.id]
+                );
+                propagatedCount += 1;
+              }
+            }
+          }
+
+          const syntheticTx: Transaction = {
+            id: txId,
+            bookId,
+            accountId: String(ruleRow.account_id),
+            kind: ruleRow.kind === "income" ? "income" : "expense",
+            status: "pending",
+            statusManual: false,
+            description: nextDesc,
+            amountCents: Number(ruleRow.amount_cents),
+            date: `${ym}-${String(Math.min(28, Math.max(1, Number(ruleRow.day_of_month) || 1))).padStart(2, "0")}`,
+            categoryId: nextCategoryId,
+            tags: nextTags,
+            isPix: Boolean(Number(ruleRow.is_pix || 0)),
+            refunded: false,
+            recurrenceGroupId: ruleId,
+            recurrenceActive: Boolean(Number(ruleRow.active ?? 1)),
+            aiCreated: String(ruleRow.source) === "ai",
+            userCorrected: false,
+            classificationEditedByUser: !isAi,
+            source: (ruleRow.source === "ai" || ruleRow.source === "open_finance" ? ruleRow.source : "manual") as TransactionSource,
+            createdAt: String(ruleRow.created_at),
+          };
+          return { transaction: syntheticTx, propagatedCount, logId: undefined, summary: undefined, bookId: book.id };
+        }
+
         if (!existingRow) throw new LedgerError("Lançamento não encontrado neste livro.", 404);
         const existing = mapTransaction(existingRow, todayIso);
 
-        if (existing.source === "open_finance") {
-          throw new LedgerError("Lançamentos importados do Open Finance são imutáveis (ADR-0007).", 403);
+        const hasFinancialPatch =
+          patch.amountCents !== undefined ||
+          patch.date !== undefined ||
+          patch.accountId !== undefined ||
+          patch.isPix !== undefined ||
+          patch.status !== undefined;
+        const hasClassificationPatch =
+          patch.description !== undefined ||
+          Boolean(patch.restoreBankDescription) ||
+          patch.categoryId !== undefined ||
+          patch.categoryName !== undefined ||
+          patch.tags !== undefined;
+
+        if (existing.source === "open_finance" && hasFinancialPatch) {
+          throw new LedgerError(
+            "Dados bancários de lançamentos do Open Finance são imutáveis (ADR-0007/ADR-0012). Apenas descrição, Categoria e Etiquetas podem ser editadas.",
+            403
+          );
         }
 
         if (isAi) {
-          const requiresConfirmation =
-            existing.source === "manual" || !existing.aiCreated || existing.userCorrected || existing.refunded;
-          if (requiresConfirmation && !actor.confirmedInChat) {
-            throw new LedgerError(
-              "Este lançamento foi criado manualmente ou já foi corrigido/estornado pela pessoa. Peça confirmação explícita ('sim') no chat do Grok antes de prosseguir (ADR-0005).",
-              409,
-              { requiresConfirmationInChat: true, transactionId: txId }
-            );
+          if (hasFinancialPatch) {
+            const requiresConfirmation =
+              existing.source === "manual" || !existing.aiCreated || existing.userCorrected || existing.refunded;
+            if (requiresConfirmation && !actor.confirmedInChat) {
+              throw new LedgerError(
+                "Este lançamento foi criado manualmente ou já foi corrigido/estornado pela pessoa. Peça confirmação explícita ('sim') no chat do Grok antes de prosseguir (ADR-0005).",
+                409,
+                { requiresConfirmationInChat: true, transactionId: txId }
+              );
+            }
+          } else if (hasClassificationPatch) {
+            const requiresClassificationConfirmation =
+              Boolean(existing.classificationEditedByUser) || existing.refunded;
+            if (requiresClassificationConfirmation && !actor.confirmedInChat) {
+              throw new LedgerError(
+                "A classificação deste lançamento já foi editada ou estornada pela pessoa. Peça confirmação explícita ('sim') no chat do Grok antes de prosseguir (ADR-0005/ADR-0012).",
+                409,
+                { requiresConfirmationInChat: true, transactionId: txId }
+              );
+            }
           }
         }
 
@@ -918,19 +1048,68 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
         const nextAcc = patch.accountId ?? existing.accountId;
         await assertAccountInBook(tx, bookId, existing.accountId);
         await assertAccountInBook(tx, bookId, nextAcc);
-        if (patch.categoryId) {
-          await assertCategoryInBook(tx, bookId, patch.categoryId);
+
+        let nextCategoryId: string | null = existing.categoryId ?? null;
+        if (patch.categoryId !== undefined) {
+          if (patch.categoryId === null || patch.categoryId === "") {
+            nextCategoryId = null;
+          } else {
+            await assertCategoryInBook(tx, bookId, patch.categoryId);
+            nextCategoryId = patch.categoryId;
+          }
+        } else if (patch.categoryName !== undefined) {
+          if (patch.categoryName === null || patch.categoryName.trim() === "") {
+            nextCategoryId = null;
+          } else {
+            nextCategoryId = await resolveCategoryByRef(
+              tx,
+              bookId,
+              { categoryName: patch.categoryName },
+              { strict: true }
+            );
+          }
         }
 
-        const nextDesc = patch.description?.trim() ? patch.description.trim() : existing.description;
+        const preservedBankDesc =
+          existing.source === "open_finance"
+            ? existing.bankDescription || existing.description
+            : existing.bankDescription ?? null;
+        const nextDesc = patch.restoreBankDescription
+          ? preservedBankDesc || existing.description
+          : patch.description?.trim()
+            ? patch.description.trim()
+            : existing.description;
         const nextDate = patch.date ?? existing.date;
-        const nextCategoryId = patch.categoryId !== undefined ? patch.categoryId : existing.categoryId ?? null;
-        const nextTags = patch.tags ?? existing.tags;
+
+        const nextTags =
+          patch.tags !== undefined
+            ? await ensureTagsInBook(
+                tx,
+                bookId,
+                mergeTransactionTags(existing.tags, patch.tags, patch.tagsMode ?? "replace")
+              )
+            : sanitizeUserTags(existing.tags);
         const nextIsPix = patch.isPix ?? existing.isPix;
         const nextStatus = patch.status ?? (nextDate <= todayIso ? "realized" : "pending");
         const nextStatusManual = patch.status !== undefined ? 1 : existing.statusManual ? 1 : 0;
 
-        if (isAi) {
+        if (existing.source === "open_finance") {
+          if (isAi) {
+            await tx.run(
+              `UPDATE transactions
+               SET description=$1, bank_description=$2, category_id=$3, tags_json=$4, ai_modified_at=$5
+               WHERE id=$6`,
+              [nextDesc, preservedBankDesc, nextCategoryId, JSON.stringify(nextTags), now, txId]
+            );
+          } else {
+            await tx.run(
+              `UPDATE transactions
+               SET description=$1, bank_description=$2, category_id=$3, tags_json=$4, classification_edited_by_user=1
+               WHERE id=$5`,
+              [nextDesc, preservedBankDesc, nextCategoryId, JSON.stringify(nextTags), txId]
+            );
+          }
+        } else if (isAi) {
           await tx.run(
             `UPDATE transactions SET description=$1, amount_cents=$2, date=$3, account_id=$4, category_id=$5, tags_json=$6, is_pix=$7, status=$8, status_manual=$9, ai_modified_at=$10 WHERE id=$11`,
             [
@@ -948,8 +1127,10 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
             ]
           );
         } else {
+          const nextClassificationEdited =
+            hasClassificationPatch || existing.classificationEditedByUser ? 1 : 0;
           await tx.run(
-            `UPDATE transactions SET description=$1, amount_cents=$2, date=$3, account_id=$4, category_id=$5, tags_json=$6, is_pix=$7, status=$8, status_manual=$9, user_corrected=1 WHERE id=$10`,
+            `UPDATE transactions SET description=$1, amount_cents=$2, date=$3, account_id=$4, category_id=$5, tags_json=$6, is_pix=$7, status=$8, status_manual=$9, user_corrected=1, classification_edited_by_user=$10 WHERE id=$11`,
             [
               nextDesc,
               nextAmount,
@@ -960,12 +1141,80 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
               nextIsPix ? 1 : 0,
               nextStatus,
               nextStatusManual,
+              nextClassificationEdited,
               txId,
             ]
           );
         }
 
-        await syncAccountBalances(tx, bookId);
+        if (hasFinancialPatch) {
+          await syncAccountBalances(tx, bookId);
+        }
+
+        // Propagação automática de novas Etiquetas para todos os meses anteriores e seguintes
+        // do mesmo Parcelamento ou Recorrência (manual, IA, recurring_rules e Open Finance)
+        const prevTagKeys = new Set(existing.tags.map((t) => t.toLowerCase()));
+        const addedTags = nextTags.filter((t) => !prevTagKeys.has(t.toLowerCase()));
+        const propagatedBefore: Array<{ id: string; tags: string[] }> = [];
+        let propagatedCount = 0;
+
+        if (
+          addedTags.length > 0 &&
+          (existing.installmentGroupId ||
+            (existing.installmentTotal != null && existing.installmentTotal > 1) ||
+            existing.recurrenceGroupId ||
+            existing.source === "open_finance")
+        ) {
+          const candidateRows = await tx.query<Record<string, unknown>>(
+            "SELECT * FROM transactions WHERE book_id = $1 AND kind = $2 AND id <> $3",
+            [bookId, existing.kind, txId]
+          );
+          const candidates = candidateRows.map((r) => mapTransaction(r, todayIso));
+          const siblingIds = findSeriesSiblingIds(existing, candidates);
+          if (siblingIds.length > 0) {
+            const candById = new Map(candidates.map((c) => [c.id, c]));
+            for (const sibId of siblingIds) {
+              const sib = candById.get(sibId);
+              if (!sib) continue;
+              if (isAi && !actor.confirmedInChat && (sib.classificationEditedByUser || sib.refunded)) {
+                continue;
+              }
+              const mergedSibTags = mergeTransactionTags(sib.tags, addedTags, "add");
+              if (mergedSibTags.length === sib.tags.length) continue;
+              propagatedBefore.push({ id: sib.id, tags: sib.tags });
+              if (isAi) {
+                await tx.run(
+                  "UPDATE transactions SET tags_json=$1, ai_modified_at=$2 WHERE id=$3",
+                  [JSON.stringify(mergedSibTags), now, sib.id]
+                );
+              } else {
+                await tx.run(
+                  "UPDATE transactions SET tags_json=$1, classification_edited_by_user=1 WHERE id=$2",
+                  [JSON.stringify(mergedSibTags), sib.id]
+                );
+              }
+              propagatedCount += 1;
+            }
+          }
+
+          if (existing.recurrenceGroupId) {
+            const ruleRow = await tx.get<Record<string, unknown>>(
+              "SELECT id, tags_json FROM recurring_rules WHERE id = $1 AND book_id = $2",
+              [existing.recurrenceGroupId, bookId]
+            );
+            if (ruleRow) {
+              const curRuleTags = sanitizeUserTags(JSON.parse(String(ruleRow.tags_json || "[]")) as string[]);
+              const nextRuleTags = mergeTransactionTags(curRuleTags, addedTags, "add");
+              if (nextRuleTags.length !== curRuleTags.length) {
+                await tx.run("UPDATE recurring_rules SET tags_json=$1 WHERE id=$2", [
+                  JSON.stringify(nextRuleTags),
+                  String(ruleRow.id),
+                ]);
+              }
+            }
+          }
+        }
+
         const updatedRow = await tx.get<Record<string, unknown>>("SELECT * FROM transactions WHERE id = $1", [txId]);
         const updated = mapTransaction(updatedRow!, todayIso);
 
@@ -973,7 +1222,11 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
         let summary: string | undefined;
         if (isAi) {
           logId = newId("ailog");
-          summary = `Alterou lançamento '${nextDesc}' para R$ ${formatBRLShort(nextAmount)}`;
+          const classificationOnly = !hasFinancialPatch;
+          const propSuffix = propagatedCount > 0 ? ` (+${propagatedCount} da mesma série)` : "";
+          summary = classificationOnly
+            ? `Classificou lançamento '${nextDesc}'${propSuffix}`
+            : `Alterou lançamento '${nextDesc}' para R$ ${formatBRLShort(nextAmount)}${propSuffix}`;
           await tx.run(
             `INSERT INTO ai_logs (id, user_id, book_id, book_name, tool_name, summary, entity_type, entity_id, snapshot_json, undone, created_at)
              VALUES ($1,$2,$3,$4,$5,$6,'transaction',$7,$8,0,$9)`,
@@ -985,13 +1238,18 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
               actor.toolName || "alterar_lancamento",
               summary,
               txId,
-              JSON.stringify({ action: "revert_transaction", before: existing }),
+              JSON.stringify({
+                action: "revert_transaction",
+                classificationOnly,
+                before: existing,
+                ...(propagatedBefore.length > 0 ? { propagatedBefore } : {}),
+              }),
               now,
             ]
           );
         }
 
-        return { transaction: updated, logId, summary, bookId: book.id };
+        return { transaction: updated, propagatedCount, logId, summary, bookId: book.id };
       });
 
       if (isAi && out.summary) {
@@ -1006,7 +1264,12 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
         });
       }
 
-      return { transaction: out.transaction, logId: out.logId, summary: out.summary };
+      return {
+        transaction: out.transaction,
+        propagatedCount: out.propagatedCount,
+        logId: out.logId,
+        summary: out.summary,
+      };
     },
 
     async setTransactionInternalTransfer(

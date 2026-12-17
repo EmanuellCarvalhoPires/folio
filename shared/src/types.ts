@@ -20,6 +20,7 @@ export type TransactionSource = "manual" | "ai" | "open_finance";
 export type InternalTransferScope = "none" | "cross_bank" | "same_bank" | "offset";
 export type InternalTransferOverride = "internal" | "same_bank" | "normal";
 export type TransactionViewScope = "all" | "bank";
+export type TagUpdateMode = "add" | "replace" | "remove";
 
 export interface Investment {
   id: string;
@@ -111,6 +112,7 @@ export interface Transaction {
   status: TransactionStatus;
   statusManual: boolean;
   description: string;
+  bankDescription?: string | null; // ADR-0012: descrição oficial do banco (Open Finance), preservada para referência e regras ADR-0009/0010
   amountCents: number; // sempre positivo; direção vem de `kind` e `transferSubtype`
   date: string; // YYYY-MM-DD
   categoryId?: string | null;
@@ -125,6 +127,7 @@ export interface Transaction {
   aiCreated: boolean;
   aiModifiedAt?: string | null;
   userCorrected: boolean; // ADR-0005: após correção humana (ou estorno), IA precisa de sim no chat
+  classificationEditedByUser?: boolean; // ADR-0012: pessoa editou Classificação (descrição, Categoria ou Etiquetas) — trava IA sem travar sync Open Finance
   source?: TransactionSource; // manual | ai | open_finance (ADR-0005 + ADR-0007)
   externalId?: string | null; // deduplicação idempotente para Open Finance (Fase 2)
   internalTransferScope?: InternalTransferScope; // ADR-0009: classificação efetiva (auto + override)

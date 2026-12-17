@@ -7,6 +7,7 @@ import {
   isTransactionNeutralizedInView,
   resolveIncomeCompetenceOffset,
   resolveInvoiceStatus,
+  sanitizeUserTags,
   shiftYearMonth,
   type Account,
   type Bank,
@@ -34,6 +35,7 @@ import {
   type TransferSubtype,
 } from "@folio/shared";
 import type { DbExecutor } from "./db.js";
+import { newId } from "./auth.js";
 
 export class LedgerError extends Error {
   readonly statusCode: number;
@@ -157,10 +159,11 @@ export function mapTransaction(r: Record<string, unknown>, todayIso = getTodayIs
     status: effectiveStatus,
     statusManual,
     description: String(r.description),
+    bankDescription: r.bank_description ? String(r.bank_description) : null,
     amountCents: Number(r.amount_cents),
     date,
     categoryId: r.category_id ? String(r.category_id) : null,
-    tags: JSON.parse(String(r.tags_json || "[]")),
+    tags: sanitizeUserTags(JSON.parse(String(r.tags_json || "[]")) as string[]),
     isPix: Boolean(Number(r.is_pix)),
     refunded: Boolean(Number(r.refunded)),
     installmentGroupId: r.installment_group_id ? String(r.installment_group_id) : null,
@@ -171,6 +174,7 @@ export function mapTransaction(r: Record<string, unknown>, todayIso = getTodayIs
     aiCreated,
     aiModifiedAt: r.ai_modified_at ? String(r.ai_modified_at) : null,
     userCorrected: Boolean(Number(r.user_corrected)),
+    classificationEditedByUser: Boolean(Number(r.classification_edited_by_user || 0)),
     source,
     externalId: r.external_id ? String(r.external_id) : null,
     internalTransferScope: "none",
@@ -298,7 +302,7 @@ export function expandRecurringRules(
         const dayMatch = diffDaysIsoSimple(tx.date, dt) <= 1;
         if (amountMatch && dayMatch) return true;
         if (tx.source === "open_finance" && tx.date.slice(0, 7) === ym) {
-          const txNorm = normalizeDescForReconcile(tx.description);
+          const txNorm = normalizeDescForReconcile(tx.bankDescription || tx.description);
           if (amountMatch && (txNorm.includes(ruleNorm) || ruleNorm.includes(txNorm))) return true;
           if (
             rule.kind === "income" &&
@@ -609,7 +613,8 @@ export async function resolveReserveByRef(
 export async function resolveCategoryByRef(
   exec: DbExecutor,
   bookId: string,
-  ref: { categoryId?: string | null; categoryName?: string | null }
+  ref: { categoryId?: string | null; categoryName?: string | null },
+  opts?: { strict?: boolean }
 ): Promise<string | null> {
   if (ref.categoryId) {
     await assertCategoryInBook(exec, bookId, ref.categoryId);
@@ -617,11 +622,53 @@ export async function resolveCategoryByRef(
   }
   const needle = (ref.categoryName ?? "").trim();
   if (!needle) return null;
-  const row = await exec.get<{ id: string }>(
+  const exact = await exec.get<{ id: string }>(
+    "SELECT id FROM categories WHERE book_id = $1 AND lower(name) = lower($2) LIMIT 1",
+    [bookId, needle]
+  );
+  if (exact) return exact.id;
+  const partial = await exec.get<{ id: string }>(
     "SELECT id FROM categories WHERE book_id = $1 AND lower(name) LIKE lower($2) LIMIT 1",
     [bookId, `%${needle}%`]
   );
-  return row?.id ?? null;
+  if (partial) return partial.id;
+  if (opts?.strict) {
+    throw new LedgerError(
+      `Categoria '${needle}' não encontrada neste livro. Use uma categoria existente ou crie-a antes com criar_categoria.`,
+      400
+    );
+  }
+  return null;
+}
+
+/**
+ * Garante que todas as Etiquetas informadas existam na tabela `tags` do Livro (auto-criando as novas).
+ */
+export async function ensureTagsInBook(
+  exec: DbExecutor,
+  bookId: string,
+  tags: readonly string[]
+): Promise<string[]> {
+  const cleaned = sanitizeUserTags(tags);
+  if (cleaned.length === 0) return [];
+  const existingRows = await exec.query<{ name: string }>(
+    "SELECT name FROM tags WHERE book_id = $1",
+    [bookId]
+  );
+  const existingByKey = new Map(existingRows.map((r) => [String(r.name).toLowerCase(), String(r.name)]));
+  const resolved: string[] = [];
+  for (const tag of cleaned) {
+    const key = tag.toLowerCase();
+    const match = existingByKey.get(key);
+    if (match) {
+      resolved.push(match);
+    } else {
+      await exec.run("INSERT INTO tags (id, book_id, name) VALUES ($1,$2,$3)", [newId("tag"), bookId, tag]);
+      existingByKey.set(key, tag);
+      resolved.push(tag);
+    }
+  }
+  return resolved;
 }
 
 /**

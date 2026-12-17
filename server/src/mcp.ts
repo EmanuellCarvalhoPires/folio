@@ -172,15 +172,34 @@ const MCP_TOOLS = [
   },
   {
     name: "alterar_lancamento",
-    description: "Altera lançamento. Se foi criado manualmente pela pessoa ou já foi corrigido/estornado (ADR-0005), retorna requiresConfirmationInChat: true.",
+    description:
+      "Altera lançamento ou sua Classificação (descrição, Categoria existente no Livro e Etiquetas — inclusive em lançamentos do Open Finance, ADR-0012). Classificação é livre enquanto a pessoa não tiver editado manualmente; alterar valor em lançamento manual/corrigido ou reclassificar após edição humana retorna requiresConfirmationInChat: true (ADR-0005).",
     inputSchema: {
       type: "object",
       required: ["book", "transactionId"],
       properties: {
         book: { type: "string" },
         transactionId: { type: "string" },
-        description: { type: "string" },
-        amountBRL: { type: "number" },
+        description: { type: "string", description: "Nova descrição legível do lançamento." },
+        restoreBankDescription: {
+          type: "boolean",
+          description: "Se true (Open Finance), restaura a descrição oficial enviada pelo banco.",
+        },
+        amountBRL: { type: "number", description: "Novo valor em reais (proibido em Open Finance)." },
+        categoryName: {
+          type: ["string", "null"],
+          description: "Nome de uma Categoria já existente no Livro, ou null para limpar.",
+        },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "Lista de Etiquetas a aplicar (Etiquetas novas são criadas automaticamente no Livro).",
+        },
+        tagsMode: {
+          type: "string",
+          enum: ["add", "replace", "remove"],
+          description: "Como aplicar `tags`: 'add' (padrão, mescla sem apagar), 'replace' (substitui tudo) ou 'remove'.",
+        },
         confirmedInChat: { type: "boolean", description: "True somente após confirmação explícita do usuário no chat do Grok." },
       },
     },
@@ -451,7 +470,11 @@ function compactPatrimony(p: PatrimonySummary) {
   };
 }
 
-function compactTransaction(tx: Transaction, accountNameById: ReadonlyMap<string, string>) {
+function compactTransaction(
+  tx: Transaction,
+  accountNameById: ReadonlyMap<string, string>,
+  categoryNameById?: ReadonlyMap<string, string>
+) {
   const out: Record<string, unknown> = {
     id: tx.id,
     date: tx.date,
@@ -462,6 +485,15 @@ function compactTransaction(tx: Transaction, accountNameById: ReadonlyMap<string
     status: tx.status,
     source: tx.source ?? "manual",
   };
+  if (tx.bankDescription && tx.bankDescription !== tx.description) {
+    out.bankDescription = tx.bankDescription;
+  }
+  if (tx.categoryId) {
+    out.categoryName = categoryNameById?.get(tx.categoryId) ?? tx.categoryId;
+  }
+  if (tx.tags.length > 0) {
+    out.tags = tx.tags;
+  }
   if (tx.invoiceCycleKey) out.invoiceCycleKey = tx.invoiceCycleKey;
   if (tx.installmentNumber != null && tx.installmentTotal != null) {
     out.installment = `${tx.installmentNumber}/${tx.installmentTotal}`;
@@ -475,7 +507,8 @@ function compactTransaction(tx: Transaction, accountNameById: ReadonlyMap<string
 function compactInvoice(
   inv: InvoiceCycle,
   accountNameById: ReadonlyMap<string, string>,
-  includeTransactions: boolean
+  includeTransactions: boolean,
+  categoryNameById?: ReadonlyMap<string, string>
 ) {
   const out: Record<string, unknown> = {
     cardId: inv.cardId,
@@ -504,7 +537,7 @@ function compactInvoice(
     out.refundedBRL = centsToBRL(inv.refundedCents);
   }
   if (includeTransactions) {
-    out.transactions = inv.transactions.map((t) => compactTransaction(t, accountNameById));
+    out.transactions = inv.transactions.map((t) => compactTransaction(t, accountNameById, categoryNameById));
   }
   return out;
 }
@@ -523,7 +556,11 @@ const criarLancamentoSchema = z.object({
 const alterarLancamentoSchema = z.object({
   transactionId: z.string().min(1, "Informe transactionId."),
   description: z.string().min(1).optional(),
+  restoreBankDescription: z.boolean().optional(),
   amountBRL: z.coerce.number().positive().optional(),
+  categoryName: z.string().nullable().optional(),
+  tags: z.array(z.string()).optional(),
+  tagsMode: z.enum(["add", "replace", "remove"]).optional(),
   confirmedInChat: z.boolean().optional(),
 });
 
@@ -781,6 +818,9 @@ export async function registerMcpRoute(
           const month = parsed.data.month ?? now.getUTCMonth() + 1;
           const ov = await ledger.getCompetenceOverview(userId, book.id, year, month);
           const accNameById = new Map(ov.accounts.map((a) => [a.id, a.name]));
+          const catNameById = parsed.data.includeTransactions
+            ? new Map((await ledger.getOverview(userId, book.id, year, month)).categories.map((c) => [c.id, c.name]))
+            : undefined;
           const payload: Record<string, unknown> = {
             book: { id: ov.book.id, name: ov.book.name },
             mode: "competence",
@@ -814,7 +854,7 @@ export async function registerMcpRoute(
             transactionCount: ov.transactions.length,
           };
           if (parsed.data.includeTransactions) {
-            payload.transactions = ov.transactions.map((t) => compactTransaction(t, accNameById));
+            payload.transactions = ov.transactions.map((t) => compactTransaction(t, accNameById, catNameById));
           }
           return ok(payload);
         }
@@ -829,15 +869,19 @@ export async function registerMcpRoute(
               ? "competenceMonth"
               : "paymentMonth";
           const monthValue = parsed.data.cycle ?? parsed.data.competenceMonth ?? parsed.data.paymentMonth ?? defaultMonth;
-          const [invoices, patSummary] = await Promise.all([
+          const [invoices, patSummary, fullOv] = await Promise.all([
             ledger.getInvoices(userId, book.id, {
               cycle: parsed.data.cycle,
               competenceMonth: parsed.data.competenceMonth,
               paymentMonth: parsed.data.paymentMonth ?? (!parsed.data.cycle && !parsed.data.competenceMonth ? defaultMonth : undefined),
             }),
             ledger.getPatrimonySummary(userId, book.id),
+            parsed.data.includeTransactions
+              ? ledger.getOverview(userId, book.id, Number(monthValue.slice(0, 4)), Number(monthValue.slice(5, 7)))
+              : Promise.resolve(null),
           ]);
           const accNameById = new Map(patSummary.accounts.map((a) => [a.id, a.name]));
+          const catNameById = fullOv ? new Map(fullOv.categories.map((c) => [c.id, c.name])) : undefined;
           return ok({
             book: { id: book.id, name: book.name },
             filterBy,
@@ -849,7 +893,7 @@ export async function registerMcpRoute(
               remainingBRL: centsToBRL(invoices.reduce((s, i) => s + i.remainingCents, 0)),
             },
             invoices: invoices.map((inv) =>
-              compactInvoice(inv, accNameById, parsed.data.includeTransactions)
+              compactInvoice(inv, accNameById, parsed.data.includeTransactions, catNameById)
             ),
           });
         }
@@ -892,13 +936,22 @@ export async function registerMcpRoute(
             parsed.data.transactionId,
             {
               description: parsed.data.description,
+              restoreBankDescription: parsed.data.restoreBankDescription,
               amountCents: parsed.data.amountBRL !== undefined ? Math.round(parsed.data.amountBRL * 100) : undefined,
+              categoryName: parsed.data.categoryName,
+              tags: parsed.data.tags,
+              tagsMode: parsed.data.tags !== undefined ? parsed.data.tagsMode ?? "add" : undefined,
             },
             { kind: "ai", confirmedInChat: Boolean(parsed.data.confirmedInChat), toolName: "alterar_lancamento" }
           );
           return ok({
             ok: true,
             transactionId: updated.transaction.id,
+            description: updated.transaction.description,
+            bankDescription: updated.transaction.bankDescription ?? undefined,
+            categoryId: updated.transaction.categoryId ?? null,
+            tags: updated.transaction.tags,
+            propagatedCount: updated.propagatedCount ?? 0,
             logId: updated.logId,
             summary: updated.summary,
           });

@@ -12,7 +12,6 @@ import {
   Filter,
   Landmark,
   Layers,
-  Lock,
   Pencil,
   PiggyBank,
   Plus,
@@ -34,10 +33,11 @@ import {
 import { api } from "../api/client";
 import { useApp } from "../context/AppContext";
 import { BANK_STYLES } from "../components/BankCard";
-import { DonutChart, type DonutSlice } from "../components/DonutChart";
+import { DonutChart } from "../components/DonutChart";
 import { EmptyState, ErrorCard, MonthSkeleton } from "../components/States";
 import { YearMonthBar } from "../components/YearMonthBar";
 import {
+  buildAllocationDonut,
   buildMonthTableView,
   computeNextInternalTransferOverride,
   formatShortDate,
@@ -424,34 +424,14 @@ export function MesScreen({
       (selectedBankEntry.inv && selectedBankEntry.inv.status !== "paid" ? selectedBankEntry.inv.remainingCents : 0)
     : patrimony?.freeBalanceAfterInvoicesCents ?? null;
 
-  // Card Investimentos: agrupa investimentos cadastrados por banco (ou apenas o banco selecionado)
-  const scopedInvestments = selectedBankEntry
-    ? investments.filter((inv) => inv.bankId === selectedBankEntry.bank.id)
-    : activeBankFilter === "todos"
-      ? investments
-      : [];
-  const invByBank = new Map<string, number>();
-  for (const inv of scopedInvestments) {
-    if (inv.currentCents <= 0) continue;
-    invByBank.set(inv.bankId, (invByBank.get(inv.bankId) ?? 0) + inv.currentCents);
-  }
-  const totalInvestmentsCents = Array.from(invByBank.values()).reduce((s, v) => s + v, 0);
-  const investmentSlices: DonutSlice[] = Array.from(invByBank.entries())
-    .map(([bankId, totalCents]) => {
-      const bank = bankById.get(bankId);
-      const color =
-        bank?.slug === "custom"
-          ? bank.color || BANK_STYLES.custom.badgeBg
-          : (bank && BANK_STYLES[bank.slug]?.badgeBg) || bank?.color || BANK_STYLES.custom.badgeBg;
-      return {
-        categoryId: bankId,
-        name: bank?.name ?? "Outros",
-        color,
-        totalCents,
-        pct: totalInvestmentsCents > 0 ? Math.round((totalCents / totalInvestmentsCents) * 100) : 0,
-      };
-    })
-    .sort((a, b) => b.totalCents - a.totalCents);
+  // Card Investimentos e Reservas: agrupa por tipo de investimento + categoria "Reservas", coloridos pela paleta do banco
+  const allocationDonut = buildAllocationDonut({
+    banks,
+    accounts,
+    investments,
+    reserves: overview.reserves,
+    activeBankFilter,
+  });
 
   const incomeCount = tableIncomeTxs.length;
   const expenseCount = tableExpenseTxs.length;
@@ -606,15 +586,16 @@ export function MesScreen({
 
         <div className="bg-folio-surface border border-folio-line rounded-2xl p-3 flex items-center min-w-0">
           <DonutChart
-            slices={investmentSlices}
-            totalCents={totalInvestmentsCents}
+            slices={allocationDonut.slices}
+            totalCents={allocationDonut.totalCents}
             compact
-            title="Investimentos"
-            emptyLabel="Nenhum investimento cadastrado."
-            centerEmptyLabel="Investimentos"
+            title="Investimentos e Reservas"
+            emptyLabel="Nenhum investimento ou reserva."
+            centerEmptyLabel="Alocação"
             centerEmptyValue="R$ 0,00"
-            unitSingular="banco"
-            unitPlural="bancos"
+            unitSingular="tipo"
+            unitPlural="tipos"
+            maxLegendItems={4}
             showValues
           />
         </div>
@@ -1128,6 +1109,7 @@ export function MesScreen({
                         {g2.items.map((tx) => {
                           const acc = accById.get(tx.accountId);
                           const bank = acc?.bankId ? bankById.get(acc.bankId) : undefined;
+                          const cat = tx.categoryId ? catById.get(tx.categoryId) : undefined;
                           const slug: BankSlug | "wallet" = bank ? bank.slug : "wallet";
                           const colors = BANK_CHIP_STYLE[slug] || BANK_CHIP_STYLE.custom;
                           const isOF = isOpenFinanceTx(tx);
@@ -1144,6 +1126,31 @@ export function MesScreen({
                               </td>
                               <td className="py-2 px-3 font-semibold text-folio-text">
                                 <span className={tx.refunded ? "line-through" : ""}>{tx.description}</span>
+                                {cat && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ml-1.5 bg-folio-subtle text-folio-text-sec"
+                                    title={`Categoria: ${cat.name}`}
+                                  >
+                                    <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: cat.color }} />
+                                    {cat.name}
+                                  </span>
+                                )}
+                                {tx.tags.slice(0, 2).map((tg) => (
+                                  <span
+                                    key={tg}
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium ml-1 bg-folio-accent-soft text-folio-accent-text"
+                                  >
+                                    #{tg}
+                                  </span>
+                                ))}
+                                {tx.tags.length > 2 && (
+                                  <span
+                                    className="inline-flex items-center px-1 py-0.5 rounded text-[10px] font-medium ml-1 text-folio-muted"
+                                    title={tx.tags.map((tg) => `#${tg}`).join(" ")}
+                                  >
+                                    +{tx.tags.length - 2}
+                                  </span>
+                                )}
                                 {tx.status === "pending" && (
                                   <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ml-1.5 bg-folio-aviso-soft text-folio-aviso">
                                     Previsto
@@ -1194,10 +1201,16 @@ export function MesScreen({
                                       </button>
                                     )}
                                     {renderInternalTransferButton(tx, acc?.type === "card")}
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-folio-subtle text-folio-muted">
-                                      <Lock className="w-2.5 h-2.5" />
-                                      {tx.externalId?.startsWith("pluggy_rec:") ? "Projetado" : "Imutável"}
-                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => onSelectTransaction(tx)}
+                                      title="Classificar (descrição, Categoria e Etiquetas) — dados bancários imutáveis"
+                                      aria-label={`Classificar ${tx.description}`}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-folio-subtle hover:bg-folio-accent-soft hover:text-folio-accent-text text-folio-muted transition-colors cursor-pointer"
+                                    >
+                                      <Tag className="w-2.5 h-2.5" />
+                                      {tx.externalId?.startsWith("pluggy_rec:") ? "Projetado" : "Classificar"}
+                                    </button>
                                   </div>
                                 ) : (
                                   <div className="inline-flex items-center gap-0.5">

@@ -94,7 +94,10 @@ export const api = {
   createTransaction: (bookId: string, data: Record<string, unknown>) =>
     request<{ transaction: Transaction; createdCount: number }>(`/api/books/${bookId}/transactions`, { method: "POST", body: JSON.stringify(data) }),
   updateTransaction: (bookId: string, txId: string, data: Record<string, unknown>) =>
-    request<{ transaction: Transaction }>(`/api/books/${bookId}/transactions/${txId}`, { method: "PATCH", body: JSON.stringify(data) }),
+    request<{ transaction: Transaction; propagatedCount?: number }>(`/api/books/${bookId}/transactions/${txId}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
   setTransactionStatus: (bookId: string, txId: string, status: TransactionStatus) =>
     request<{ transaction: Transaction }>(`/api/books/${bookId}/transactions/${txId}/status`, {
       method: "PATCH",

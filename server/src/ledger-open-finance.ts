@@ -1,10 +1,11 @@
-import type { Account, AccountType, Transaction } from "@folio/shared";
+import { sanitizeUserTags, type Account, type AccountType, type Transaction } from "@folio/shared";
 import type { DbClient, DbExecutor } from "./db.js";
 import { newId, type AiEventBus } from "./auth.js";
 import {
   classifyExternalPositions,
   classifyOpenFinanceTransaction,
   detectBillForecastDeltaMonths,
+  findSeriesSiblingIds,
   planRecurringExpenseProjections,
   resolveCardMetadataUpdate,
   resolveEffectiveCardDates,
@@ -326,33 +327,47 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
               }
 
               const existing = await tx.get<Record<string, unknown>>(
-                "SELECT id, source, user_corrected, status, amount_cents, description, date, invoice_cycle_key FROM transactions WHERE book_id = $1 AND external_id = $2",
+                "SELECT id, source, user_corrected, status, amount_cents, description, bank_description, date, invoice_cycle_key FROM transactions WHERE book_id = $1 AND external_id = $2",
                 [bookId, classified.externalId]
               );
 
               if (existing) {
                 // Imutabilidade absoluta de Lançamentos manuais/IA ou corrigidos pelo usuário (ADR-0005 + ADR-0007)
+                // Edição de Classificação em Open Finance usa classification_edited_by_user (não trava sync — ADR-0012).
                 if (String(existing.source) !== "open_finance" || Number(existing.user_corrected) === 1) {
                   accSkipped += 1;
                   continue;
                 }
                 const existingCycle = existing.invoice_cycle_key ? String(existing.invoice_cycle_key) : null;
+                const existingBankDesc = existing.bank_description
+                  ? String(existing.bank_description)
+                  : String(existing.description);
+                const descriptionCustomized =
+                  Boolean(existing.bank_description) &&
+                  String(existing.description) !== String(existing.bank_description);
+                const nextDescription = descriptionCustomized
+                  ? String(existing.description)
+                  : classified.description;
+
                 const changed =
                   String(existing.status) !== classified.status ||
                   Number(existing.amount_cents) !== classified.amountCents ||
-                  String(existing.description) !== classified.description ||
+                  existingBankDesc !== classified.description ||
+                  String(existing.description) !== nextDescription ||
                   String(existing.date) !== classified.date ||
-                  existingCycle !== classified.invoiceCycleKey;
+                  existingCycle !== classified.invoiceCycleKey ||
+                  !existing.bank_description;
 
                 if (changed) {
                   await tx.run(
                     `UPDATE transactions
-                     SET status = $1, status_manual = 1, amount_cents = $2, description = $3, date = $4, is_pix = $5,
-                         installment_number = $6, installment_total = $7, invoice_cycle_key = $8
-                     WHERE id = $9`,
+                     SET status = $1, status_manual = 1, amount_cents = $2, description = $3, bank_description = $4,
+                         date = $5, is_pix = $6, installment_number = $7, installment_total = $8, invoice_cycle_key = $9
+                     WHERE id = $10`,
                     [
                       classified.status,
                       classified.amountCents,
+                      nextDescription,
                       classified.description,
                       classified.date,
                       classified.isPix ? 1 : 0,
@@ -370,14 +385,44 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
               }
 
               const txId = newId("tx");
+              // Herda Etiquetas de ocorrências irmãs (mesmo Parcelamento ou Recorrência) já etiquetadas
+              const existingAccRows = await tx.query<Record<string, unknown>>(
+                "SELECT * FROM transactions WHERE book_id = $1 AND account_id = $2 AND kind = $3",
+                [bookId, snap.accountId, classified.kind]
+              );
+              const existingAccTxs = existingAccRows.map((r) => mapTransaction(r, todayIso));
+              const incomingCandidate = {
+                id: txId,
+                accountId: snap.accountId,
+                kind: classified.kind,
+                description: classified.description,
+                bankDescription: classified.description,
+                amountCents: classified.amountCents,
+                date: classified.date,
+                source: "open_finance",
+                installmentNumber: classified.installmentNumber,
+                installmentTotal: classified.installmentTotal,
+                tags: [] as string[],
+              };
+              const inheritedSibIds = new Set(findSeriesSiblingIds(incomingCandidate, existingAccTxs));
+              const inheritedTags = sanitizeUserTags(
+                existingAccTxs
+                  .filter((c) => inheritedSibIds.has(c.id))
+                  .flatMap((c) => c.tags)
+                  .filter((t) => {
+                    const k = t.toLowerCase();
+                    return k !== "recorrente" && k !== "previsto";
+                  })
+              );
+
               await tx.run(
                 `INSERT INTO transactions (
                    id, book_id, account_id, destination_account_id, refund_of_tx_id, invoice_cycle_key,
-                   kind, transfer_subtype, status, status_manual, description, amount_cents, date,
+                   kind, transfer_subtype, status, status_manual, description, bank_description, amount_cents, date,
                    tags_json, is_pix, installment_number, installment_total,
-                   ai_created, user_corrected, source, external_id, created_at
+                   ai_created, user_corrected, classification_edited_by_user, source, external_id, created_at
                  ) VALUES (
-                   $1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$12,$13,$14,$15,$16,0,0,'open_finance',$17,$18
+                   $1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$12,$13,$14,$15,$16,$17,0,0,0,'open_finance',$18,$19
                  )`,
                 [
                   txId,
@@ -390,9 +435,10 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
                   classified.transferSubtype,
                   classified.status,
                   classified.description,
+                  classified.description,
                   classified.amountCents,
                   classified.date,
-                  JSON.stringify(["open-finance"]),
+                  JSON.stringify(inheritedTags),
                   classified.isPix ? 1 : 0,
                   classified.installmentNumber,
                   classified.installmentTotal,
@@ -422,6 +468,13 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
                 );
 
                 if (winner) {
+                  const reconciledTags = sanitizeUserTags([...inheritedTags, ...winner.tags]);
+                  if (winner.categoryId || reconciledTags.length !== inheritedTags.length) {
+                    await tx.run(
+                      "UPDATE transactions SET category_id = COALESCE(category_id, $1), tags_json = $2 WHERE id = $3",
+                      [winner.categoryId ?? null, JSON.stringify(reconciledTags), txId]
+                    );
+                  }
                   await tx.run("DELETE FROM transactions WHERE id = $1", [winner.id]);
                   accReconciled += 1;
                   const summary = `Reconciliou previsto '${winner.description}' (R$ ${formatBRLShort(winner.amountCents)}) com Open Finance '${classified.description}' (R$ ${formatBRLShort(classified.amountCents)})`;
@@ -451,7 +504,7 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
             // 2c. Projeção de Recorrências (6 meses) respeitando open_finance_suppressed_recurrences
             if (snap.projectRecurrences !== false) {
               const realRows = await tx.query<Record<string, unknown>>(
-                `SELECT description, amount_cents, date, invoice_cycle_key
+                `SELECT COALESCE(bank_description, description) AS description, amount_cents, date, invoice_cycle_key
                  FROM transactions
                  WHERE book_id = $1 AND account_id = $2
                    AND kind = 'expense'
@@ -488,23 +541,29 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
               for (const proj of planned) {
                 activeProjectedExtIds.add(proj.externalId);
                 const existingProj = await tx.get<Record<string, unknown>>(
-                  "SELECT id, user_corrected, amount_cents, date, invoice_cycle_key FROM transactions WHERE book_id = $1 AND external_id = $2",
+                  "SELECT id, user_corrected, description, bank_description, amount_cents, date, invoice_cycle_key FROM transactions WHERE book_id = $1 AND external_id = $2",
                   [bookId, proj.externalId]
                 );
 
                 if (existingProj) {
                   if (Number(existingProj.user_corrected) === 1) continue;
+                  const projCustomized =
+                    Boolean(existingProj.bank_description) &&
+                    String(existingProj.description) !== String(existingProj.bank_description);
+                  const nextProjDesc = projCustomized ? String(existingProj.description) : proj.description;
                   if (
                     Number(existingProj.amount_cents) !== proj.amountCents ||
                     String(existingProj.date) !== proj.date ||
-                    String(existingProj.invoice_cycle_key ?? "") !== String(proj.invoiceCycleKey ?? "")
+                    String(existingProj.invoice_cycle_key ?? "") !== String(proj.invoiceCycleKey ?? "") ||
+                    String(existingProj.bank_description ?? "") !== proj.description
                   ) {
                     await tx.run(
                       `UPDATE transactions
-                       SET description = $1, amount_cents = $2, date = $3, invoice_cycle_key = $4,
-                           recurrence_group_id = $5, recurrence_active = 1
-                       WHERE id = $6`,
+                       SET description = $1, bank_description = $2, amount_cents = $3, date = $4, invoice_cycle_key = $5,
+                           recurrence_group_id = $6, recurrence_active = 1
+                       WHERE id = $7`,
                       [
+                        nextProjDesc,
                         proj.description,
                         proj.amountCents,
                         proj.date,
@@ -518,24 +577,55 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
                   continue;
                 }
 
+                const projId = newId("tx");
+                const seriesRows = await tx.query<Record<string, unknown>>(
+                  "SELECT * FROM transactions WHERE book_id = $1 AND account_id = $2 AND kind = 'expense'",
+                  [bookId, snap.accountId]
+                );
+                const seriesTxs = seriesRows.map((r) => mapTransaction(r, todayIso));
+                const projSibIds = new Set(
+                  findSeriesSiblingIds(
+                    {
+                      id: projId,
+                      accountId: snap.accountId,
+                      kind: "expense",
+                      description: proj.description,
+                      bankDescription: proj.description,
+                      amountCents: proj.amountCents,
+                      date: proj.date,
+                      source: "open_finance",
+                      recurrenceGroupId: proj.recurrenceGroupId,
+                      recurrenceActive: true,
+                      tags: [],
+                    },
+                    seriesTxs
+                  )
+                );
+                const projTags = sanitizeUserTags([
+                  "recorrente",
+                  "previsto",
+                  ...seriesTxs.filter((s) => projSibIds.has(s.id)).flatMap((s) => s.tags),
+                ]);
+
                 await tx.run(
                   `INSERT INTO transactions (
                      id, book_id, account_id, destination_account_id, refund_of_tx_id, invoice_cycle_key,
-                     kind, transfer_subtype, status, status_manual, description, amount_cents, date,
+                     kind, transfer_subtype, status, status_manual, description, bank_description, amount_cents, date,
                      tags_json, is_pix, recurrence_group_id, recurrence_active,
-                     ai_created, user_corrected, source, external_id, created_at
+                     ai_created, user_corrected, classification_edited_by_user, source, external_id, created_at
                    ) VALUES (
-                     $1,$2,$3,NULL,NULL,$4,'expense',NULL,'pending',0,$5,$6,$7,$8,0,$9,1,0,0,'open_finance',$10,$11
+                     $1,$2,$3,NULL,NULL,$4,'expense',NULL,'pending',0,$5,$6,$7,$8,$9,0,$10,1,0,0,0,'open_finance',$11,$12
                    )`,
                   [
-                    newId("tx"),
+                    projId,
                     bookId,
                     snap.accountId,
                     proj.invoiceCycleKey,
                     proj.description,
+                    proj.description,
                     proj.amountCents,
                     proj.date,
-                    JSON.stringify(["open-finance", "recorrente", "previsto"]),
+                    JSON.stringify(projTags),
                     proj.recurrenceGroupId,
                     proj.externalId,
                     syncedAt,
