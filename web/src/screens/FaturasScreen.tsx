@@ -70,10 +70,14 @@ export function FaturasScreen({ onNewExpense }: { onNewExpense: () => void }) {
   };
 
   const handleRefund = async (txId: string) => {
-    await api.toggleRefund(activeBookId, txId);
-    await loadCycle(cycle);
-    await refresh();
-    showToast({ text: "Estado de estorno atualizado e total da fatura recalculado" });
+    try {
+      await api.toggleRefund(activeBookId, txId);
+      await loadCycle(cycle);
+      await refresh();
+      showToast({ text: "Estado de estorno atualizado e total da fatura recalculado", tone: "success" });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    }
   };
 
   if (!overview) return null;
@@ -323,42 +327,60 @@ export function FaturasScreen({ onNewExpense }: { onNewExpense: () => void }) {
                 ) : (
                   activeInvoice.transactions
                     .filter((t) => !search.trim() || t.description.toLowerCase().includes(search.toLowerCase()))
-                    .map((tx) => (
-                      <div key={tx.id} className={`px-6 py-3.5 flex items-center justify-between gap-3 ${tx.refunded ? "opacity-70 bg-folio-subtle/40" : ""}`}>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className={`text-sm font-semibold text-folio-text ${tx.refunded ? "line-through" : ""}`}>{tx.description}</span>
-                            {tx.installmentTotal && (
-                              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-subtle text-folio-muted">
-                                {tx.installmentNumber}/{tx.installmentTotal}
-                              </span>
-                            )}
-                            {tx.refunded && <StatusBadge kind="estornado" />}
-                            {tx.userCorrected && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-ia-soft text-folio-ia">
-                                <Lock className="w-3 h-3" />
-                                Trava IA
-                              </span>
+                    .map((tx) => {
+                      const isCanceled =
+                        tx.refunded ||
+                        (tx.kind === "expense" &&
+                          (tx.internalTransferScope === "offset" || tx.internalTransferScope === "same_bank"));
+                      const isRefundCredit = tx.kind === "income" && tx.internalTransferScope === "offset";
+                      return (
+                        <div key={tx.id} className={`px-6 py-3.5 flex items-center justify-between gap-3 ${isCanceled ? "opacity-60 bg-folio-subtle/40" : ""}`}>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className={`text-sm font-semibold text-folio-text ${isCanceled ? "line-through" : ""}`}>{tx.description}</span>
+                              {tx.installmentTotal && (
+                                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-subtle text-folio-muted">
+                                  {tx.installmentNumber}/{tx.installmentTotal}
+                                </span>
+                              )}
+                              {isCanceled && <StatusBadge kind="estornado" />}
+                              {isRefundCredit && (
+                                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-receita-soft text-folio-receita">
+                                  Estorno
+                                </span>
+                              )}
+                              {tx.userCorrected && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-folio-ia-soft text-folio-ia">
+                                  <Lock className="w-3 h-3" />
+                                  Trava IA
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-folio-muted mt-0.5">{tx.date.split("-").reverse().join("/")}</div>
+                          </div>
+
+                          <div className="flex items-center gap-4 shrink-0">
+                            <span
+                              className={`text-sm font-bold tabular-nums ${
+                                tx.kind === "income" ? "text-folio-receita" : "text-folio-text"
+                              } ${isCanceled ? "line-through" : ""}`}
+                            >
+                              {tx.kind === "income" ? "- " : ""}{formatBRL(tx.amountCents)}
+                            </span>
+                            {tx.kind === "expense" && tx.source !== "open_finance" && (
+                              <button
+                                type="button"
+                                onClick={() => handleRefund(tx.id)}
+                                className="folio-btn min-h-[28px] px-3 py-1.5 bg-folio-surface border border-folio-line-strong text-folio-text-sec hover:bg-folio-elevated text-xs"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                {tx.refunded ? "Restaurar" : "Estornar"}
+                              </button>
                             )}
                           </div>
-                          <div className="text-xs text-folio-muted mt-0.5">{tx.date.split("-").reverse().join("/")}</div>
                         </div>
-
-                        <div className="flex items-center gap-4 shrink-0">
-                          <span className={`text-sm font-bold tabular-nums text-folio-text ${tx.refunded ? "line-through" : ""}`}>
-                            {formatBRL(tx.amountCents)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleRefund(tx.id)}
-                            className="folio-btn min-h-[28px] px-3 py-1.5 bg-folio-surface border border-folio-line-strong text-folio-text-sec hover:bg-folio-elevated text-xs"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            {tx.refunded ? "Restaurar" : "Estornar"}
-                          </button>
-                        </div>
-                      </div>
-                    ))
+                      );
+                    })
                 )}
               </div>
             </div>

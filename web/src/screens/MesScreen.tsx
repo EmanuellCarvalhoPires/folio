@@ -250,7 +250,11 @@ export function MesScreen({
     allFilterOptions,
     negativeAccounts,
     bankScopedAllStatus,
-    tableBaseTransactions,
+    tableIncomeTxs,
+    tableExpenseTxs,
+    tableNeutralTxs,
+    incomeCents,
+    expenseCents,
     filtered,
     groupedRows,
   } = monthView;
@@ -316,10 +320,10 @@ export function MesScreen({
       await refresh();
       showToast({
         text: isNeutralizedHere
-          ? `"${tx.description}" voltou para ${tx.kind === "income" ? "Receitas" : "Despesas"}.`
-          : viewScope === "bank"
-            ? `"${tx.description}" movido para Neutros (não conta neste banco nem em Minhas Finanças).`
-            : `"${tx.description}" movido para Neutros em Minhas Finanças.`,
+          ? tx.refundOfTransactionId
+            ? `"${tx.description}" voltou a abater Despesas.`
+            : `"${tx.description}" voltou para ${tx.kind === "income" ? "Receitas" : "Despesas"}.`
+          : `"${tx.description}" movido para Neutros (não conta em Minhas Finanças nem no banco).`,
         tone: "success",
       });
     } catch (err) {
@@ -341,17 +345,13 @@ export function MesScreen({
     }
   };
 
-  const renderInternalTransferButton = (tx: Transaction, isCardAccount: boolean) => {
-    if (tx.kind === "transfer" || isCardAccount) return null;
+  const renderInternalTransferButton = (tx: Transaction) => {
+    if (tx.kind === "transfer") return null;
     const isNeutralizedHere = isTransactionNeutralizedInView(tx, viewScope);
     const isInternal = isInternalTransferTx(tx);
     const tooltip = isNeutralizedHere
-      ? "Desmarcar neutro (voltar para Receitas/Despesas)"
-      : viewScope === "bank"
-        ? isInternal
-          ? "Já neutro em Minhas Finanças — clique para neutralizar também neste banco"
-          : "Marcar como neutro (tira de Receitas/Despesas neste banco e em Minhas Finanças)"
-        : "Marcar como transferência interna (tira de Receitas/Despesas em Minhas Finanças)";
+      ? "Desmarcar neutro (voltar para Receitas/Despesas em todo o livro)"
+      : "Marcar como neutro (tira de Receitas/Despesas em Minhas Finanças e no banco)";
     return (
       <button
         type="button"
@@ -379,16 +379,7 @@ export function MesScreen({
 
   const { patrimony } = overview;
 
-  // KPIs espelham exatamente as seções Receitas e Despesas da tabela do mês (ADR-0009: transferências internas neutralizadas por escopo)
-  const tableIncomeTxs = tableBaseTransactions.filter(
-    (t) => t.kind === "income" && !isTransactionNeutralizedInView(t, viewScope)
-  );
-  const tableExpenseTxs = tableBaseTransactions.filter(
-    (t) => t.kind === "expense" && !isTransactionNeutralizedInView(t, viewScope)
-  );
-  const tableTransferTxs = tableBaseTransactions.filter((t) => isTransactionNeutralizedInView(t, viewScope));
-  const incomeCents = tableIncomeTxs.reduce((s, t) => s + t.amountCents, 0);
-  const expenseCents = tableExpenseTxs.reduce((s, t) => s + t.amountCents, 0);
+  // KPIs espelham exatamente buildMonthTableView (consistência total com computeKpiTotals no backend)
   const netCents = incomeCents - expenseCents;
   const savingsPct = incomeCents > 0 ? Math.round((netCents / incomeCents) * 100) : 0;
   const expenseRatio = incomeCents > 0 ? Math.round((expenseCents / incomeCents) * 100) : 0;
@@ -435,7 +426,7 @@ export function MesScreen({
 
   const incomeCount = tableIncomeTxs.length;
   const expenseCount = tableExpenseTxs.length;
-  const transferCount = tableTransferTxs.length;
+  const transferCount = tableNeutralTxs.length;
   const totalActiveFilters = selectedFilters.length + (activeBankFilter !== "todos" ? 1 : 0);
 
   const renderSortIcon = (col: SortCol) => {
@@ -1200,7 +1191,7 @@ export function MesScreen({
                                         <Ban className="w-3.5 h-3.5" />
                                       </button>
                                     )}
-                                    {renderInternalTransferButton(tx, acc?.type === "card")}
+                                    {renderInternalTransferButton(tx)}
                                     <button
                                       type="button"
                                       onClick={() => onSelectTransaction(tx)}
@@ -1214,7 +1205,7 @@ export function MesScreen({
                                   </div>
                                 ) : (
                                   <div className="inline-flex items-center gap-0.5">
-                                    {renderInternalTransferButton(tx, acc?.type === "card")}
+                                    {renderInternalTransferButton(tx)}
                                     <button
                                       type="button"
                                       onClick={() => handleToggleStatus(tx)}

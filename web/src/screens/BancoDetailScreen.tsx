@@ -193,10 +193,14 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
   };
 
   const handleRefund = async (txId: string) => {
-    await api.toggleRefund(activeBookId, txId);
-    await loadCycle(cycle);
-    await refresh();
-    showToast({ text: "Estorno atualizado" });
+    try {
+      await api.toggleRefund(activeBookId, txId);
+      await loadCycle(cycle);
+      await refresh();
+      showToast({ text: "Estorno atualizado", tone: "success" });
+    } catch (err) {
+      showToast({ text: (err as Error).message, tone: "error" });
+    }
   };
 
   const handleDeleteInvestment = async (id: string, name: string) => {
@@ -657,49 +661,65 @@ export function BancoDetailScreen({ bankId, onNewTransaction, onSelectTransactio
               <div className="divide-y divide-folio-line/70">
                 {activeInvoice.transactions
                   .filter((tx) => !q || tx.description.toLowerCase().includes(q))
-                  .map((tx) => (
-                    <div
-                      key={tx.id}
-                      onClick={() => onSelectTransaction(tx)}
-                      className={`px-5 py-2.5 flex items-center justify-between gap-3 hover:bg-folio-elevated transition cursor-pointer ${
-                        tx.refunded ? "opacity-60" : ""
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-folio-text flex items-center gap-2">
-                          <span className={tx.refunded ? "line-through" : ""}>{tx.description}</span>
-                          {tx.installmentNumber && tx.installmentTotal && (
-                            <span className="px-1.5 py-0.5 rounded bg-folio-subtle text-[10px] text-folio-muted tabular-nums">
-                              {tx.installmentNumber}/{tx.installmentTotal}
-                            </span>
-                          )}
-                          {tx.refunded && (
-                            <span className="px-1.5 py-0.5 rounded bg-folio-subtle text-[10px] text-folio-muted">
-                              Estornado
-                            </span>
-                          )}
+                  .map((tx) => {
+                    const isCanceled =
+                      tx.refunded ||
+                      (tx.kind === "expense" &&
+                        (tx.internalTransferScope === "offset" || tx.internalTransferScope === "same_bank"));
+                    const isRefundCredit = tx.kind === "income" && tx.internalTransferScope === "offset";
+                    return (
+                      <div
+                        key={tx.id}
+                        onClick={() => onSelectTransaction(tx)}
+                        className={`px-5 py-2.5 flex items-center justify-between gap-3 hover:bg-folio-elevated transition cursor-pointer ${
+                          isCanceled ? "opacity-60" : ""
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-folio-text flex items-center gap-2">
+                            <span className={isCanceled ? "line-through" : ""}>{tx.description}</span>
+                            {tx.installmentNumber && tx.installmentTotal && (
+                              <span className="px-1.5 py-0.5 rounded bg-folio-subtle text-[10px] text-folio-muted tabular-nums">
+                                {tx.installmentNumber}/{tx.installmentTotal}
+                              </span>
+                            )}
+                            {isCanceled && (
+                              <span className="px-1.5 py-0.5 rounded bg-folio-subtle text-[10px] text-folio-muted">
+                                Estornado
+                              </span>
+                            )}
+                            {isRefundCredit && (
+                              <span className="px-1.5 py-0.5 rounded bg-folio-receita-soft text-[10px] font-semibold text-folio-receita">
+                                Estorno
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-folio-muted tabular-nums">
+                            {tx.date.split("-").reverse().join("/")}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-folio-muted tabular-nums">
-                          {tx.date.split("-").reverse().join("/")}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3 shrink-0" onClick={(e) => e.stopPropagation()}>
-                        <span className={`text-xs font-bold tabular-nums ${tx.kind === "income" ? "text-folio-receita" : "text-folio-text"}`}>
-                          {tx.kind === "income" ? "- " : ""}{formatBRL(tx.amountCents)}
-                        </span>
-                        {tx.kind === "expense" && (
-                          <button
-                            type="button"
-                            onClick={() => handleRefund(tx.id)}
-                            className="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-folio-elevated border border-folio-line-strong text-folio-text-sec hover:text-folio-text inline-flex items-center gap-1 cursor-pointer"
+                        <div className="flex items-center gap-3 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          <span
+                            className={`text-xs font-bold tabular-nums ${
+                              tx.kind === "income" ? "text-folio-receita" : "text-folio-text"
+                            } ${isCanceled ? "line-through" : ""}`}
                           >
-                            <RotateCcw className="w-3 h-3" />
-                            {tx.refunded ? "Restaurar" : "Estornar"}
-                          </button>
-                        )}
+                            {tx.kind === "income" ? "- " : ""}{formatBRL(tx.amountCents)}
+                          </span>
+                          {tx.kind === "expense" && tx.source !== "open_finance" && (
+                            <button
+                              type="button"
+                              onClick={() => handleRefund(tx.id)}
+                              className="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-folio-elevated border border-folio-line-strong text-folio-text-sec hover:text-folio-text inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              {tx.refunded ? "Restaurar" : "Estornar"}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             </>
           ) : activePanel.kind === "checking" ? (

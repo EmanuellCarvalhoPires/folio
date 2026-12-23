@@ -378,8 +378,11 @@ describe("Open Finance Brasil (Meu Pluggy — ADR-0007)", () => {
       assert.equal(cardAfter.limitCents, 1200000);
       // Receitas do mês deve ser apenas R$ 5.000,00 (estorno e pagamento de fatura do cartão NÃO inflaram Receitas!)
       assert.equal(ov1.summary.incomeCents, 500000);
-      // Despesa efetivada no mês: compra cartão R$ 320,50 - estorno R$ 20,50 = R$ 300,00 (mercado ainda PENDING)
-      assert.equal(ov1.summary.expenseCents, 30000);
+      // Estorno avulso Open Finance no cartão (R$ 20,50 sem compra correspondente) vai para Neutros ("offset")
+      // e não distorce a compra do Notebook (R$ 320,50); mercado ainda está PENDING
+      assert.equal(ov1.summary.expenseCents, 32050);
+      const cardRefundTx = ov1.transactions.find((t: { externalId?: string }) => t.externalId === "pluggy:pg_tx_card_estorno");
+      assert.equal(cardRefundTx?.internalTransferScope, "offset");
 
       // 5. Segunda sincronização idêntica: ZERO duplicatas!
       const sync2 = await app.inject({
@@ -1291,6 +1294,281 @@ describe("Open Finance Brasil (Meu Pluggy — ADR-0007)", () => {
       assert.equal(recLogs.length, 1, "Reconciliação deve ser registrada no Log da IA");
     } finally {
       await app.close();
+    }
+  });
+
+  it("classifica PAGAMENTO DEBITO AUTOMATICO no cartão como invoice_payment, reclassifica no re-sync e migra na migration 012", async () => {
+    const fakeState = {
+      expectedSecret: "segredo-itau-bill",
+      items: {
+        [TEST_ITEM_ID]: {
+          id: TEST_ITEM_ID,
+          connector: { id: 201, name: "Itaú" },
+          status: "UPDATED",
+        },
+      },
+      accountsByItem: {
+        [TEST_ITEM_ID]: [
+          {
+            id: "pg_itau_card",
+            itemId: TEST_ITEM_ID,
+            type: "CREDIT",
+            subtype: "CREDIT_CARD",
+            name: "Cartão Itaú",
+            balance: 11.9,
+            currencyCode: "BRL",
+            creditData: { creditLimit: 3000, availableCreditLimit: 2988.1 },
+          },
+        ],
+      },
+      txsByAccount: {
+        pg_itau_card: [
+          {
+            id: "pg_itau_pagto_deb_aut",
+            description: "PAGAMENTO DEBITO AUTOMATICO",
+            amount: -11.9,
+            date: "2026-12-10T10:00:00.000Z",
+            type: "CREDIT",
+            status: "POSTED",
+          },
+          {
+            id: "pg_itau_buy_190",
+            description: "Loja X",
+            amount: 190.81,
+            date: "2026-12-11T10:00:00.000Z",
+            type: "DEBIT",
+            status: "POSTED",
+          },
+          {
+            id: "pg_itau_ref_190",
+            description: "Estorno de compra",
+            amount: -190.81,
+            date: "2026-12-19T10:00:00.000Z",
+            type: "CREDIT",
+            status: "POSTED",
+          },
+        ],
+      } as Record<string, PluggyTransactionPayload[]>,
+    };
+
+    const { app, db } = await createApp({
+      nodeEnv: "test",
+      databaseUrl: "sqlite::memory:",
+      jwtSecret: "test-jwt-secret-bill-reclass-32-ch",
+      allowRegistration: true,
+      seedDemo: false,
+      rateLimitEnabled: false,
+      openFinanceDailySyncEnabled: false,
+      pluggyClient: createFakePluggyClient(fakeState),
+    });
+
+    try {
+      const reg = await app.inject({
+        method: "POST",
+        url: "/api/auth/register",
+        payload: { name: "Emanuell Carvalho Pires", email: "itau-bill@folio.app", password: "SenhaForte123!" },
+      });
+      const authHeaders = { authorization: `Bearer ${reg.json().token as string}` };
+      const bookId = (
+        await app.inject({
+          method: "POST",
+          url: "/api/books",
+          headers: authHeaders,
+          payload: { name: "Pessoal", type: "individual", color: "#0D6E6B" },
+        })
+      ).json().book.id as string;
+
+      const bankId = (
+        await app.inject({
+          method: "POST",
+          url: `/api/books/${bookId}/banks`,
+          headers: authHeaders,
+          payload: { name: "Itaú", slug: "itau", monogram: "IT", color: "#D96000" },
+        })
+      ).json().bank.id as string;
+
+      const cardId = (
+        await app.inject({
+          method: "POST",
+          url: `/api/books/${bookId}/accounts`,
+          headers: authHeaders,
+          payload: { name: "Cartão Itaú", type: "card", bankId, limitCents: 300000, closingDay: 3, dueDay: 10 },
+        })
+      ).json().account.id as string;
+
+      await app.inject({
+        method: "PUT",
+        url: "/api/open-finance/config",
+        headers: authHeaders,
+        payload: { clientId: TEST_CLIENT_ID, clientSecret: fakeState.expectedSecret },
+      });
+      await app.inject({
+        method: "POST",
+        url: "/api/open-finance/items",
+        headers: authHeaders,
+        payload: { pluggyItemId: TEST_ITEM_ID },
+      });
+      await app.inject({
+        method: "PUT",
+        url: "/api/open-finance/mappings",
+        headers: authHeaders,
+        payload: {
+          pluggyItemId: TEST_ITEM_ID,
+          pluggyAccountId: "pg_itau_card",
+          pluggyAccountName: "Cartão Itaú",
+          pluggyAccountType: "CREDIT",
+          bookId,
+          folioAccountId: cardId,
+        },
+      });
+
+      // 1. Sync inicial classifica PAGAMENTO DEBITO AUTOMATICO como transfer/invoice_payment e pareia compra+estorno (offset)
+      const sync1 = await app.inject({ method: "POST", url: "/api/open-finance/sync", headers: authHeaders, payload: {} });
+      assert.equal(sync1.statusCode, 200);
+
+      const ov1 = (
+        await app.inject({ method: "GET", url: `/api/books/${bookId}/overview?year=2026&month=12`, headers: authHeaders })
+      ).json();
+      assert.equal(ov1.summary.incomeCents, 0);
+      assert.equal(ov1.summary.expenseCents, 0);
+
+      const pagtoTx = ov1.transactions.find(
+        (t: { externalId?: string }) => t.externalId === "pluggy:pg_itau_pagto_deb_aut"
+      );
+      assert.equal(pagtoTx.kind, "transfer");
+      assert.equal(pagtoTx.transferSubtype, "invoice_payment");
+      assert.equal(pagtoTx.destinationAccountId, cardId);
+      assert.equal(pagtoTx.refundOfTransactionId, null);
+
+      const buy190 = ov1.transactions.find((t: { externalId?: string }) => t.externalId === "pluggy:pg_itau_buy_190");
+      const ref190 = ov1.transactions.find((t: { externalId?: string }) => t.externalId === "pluggy:pg_itau_ref_190");
+      assert.equal(buy190.internalTransferScope, "offset");
+      assert.equal(ref190.internalTransferScope, "offset");
+
+      // Permite reverter manualmente a neutralização de estorno no cartão via PATCH /internal-transfer
+      const revertRef = await app.inject({
+        method: "PATCH",
+        url: `/api/books/${bookId}/transactions/${ref190.id}/internal-transfer`,
+        headers: authHeaders,
+        payload: { override: "normal" },
+      });
+      assert.equal(revertRef.statusCode, 200);
+      assert.equal(revertRef.json().transaction.internalTransferScope, "none");
+
+      // Restaura override para null -> volta a ser offset
+      const restoreRef = await app.inject({
+        method: "PATCH",
+        url: `/api/books/${bookId}/transactions/${ref190.id}/internal-transfer`,
+        headers: authHeaders,
+        payload: { override: null },
+      });
+      assert.equal(restoreRef.statusCode, 200);
+      assert.equal(restoreRef.json().transaction.internalTransferScope, "offset");
+
+      // 2. Simula registro antigo importado incorretamente como income + descrição customizada + categoria/tags
+      // e valida que o re-sync reclassifica para transfer/invoice_payment preservando classificação do usuário
+      const catId = ov1.categories[0].id as string;
+      await db.run(
+        `UPDATE transactions
+         SET kind = 'income', transfer_subtype = NULL, destination_account_id = NULL,
+             refund_of_tx_id = 'open_finance_credit', description = 'Pgto Fatura Itaú (custom)',
+             category_id = $1, tags_json = '["fatura-itau"]'
+         WHERE id = $2`,
+        [catId, pagtoTx.id]
+      );
+
+      const sync2 = await app.inject({ method: "POST", url: "/api/open-finance/sync", headers: authHeaders, payload: {} });
+      assert.equal(sync2.statusCode, 200);
+      assert.equal(sync2.json().updatedCount, 1);
+
+      const rowAfterResync = await db.get<Record<string, unknown>>(
+        "SELECT kind, transfer_subtype, destination_account_id, refund_of_tx_id, description, category_id, tags_json FROM transactions WHERE id = $1",
+        [pagtoTx.id]
+      );
+      assert.equal(rowAfterResync?.kind, "transfer");
+      assert.equal(rowAfterResync?.transfer_subtype, "invoice_payment");
+      assert.equal(rowAfterResync?.destination_account_id, cardId);
+      assert.equal(rowAfterResync?.refund_of_tx_id, null);
+      assert.equal(rowAfterResync?.description, "Pgto Fatura Itaú (custom)");
+      assert.equal(rowAfterResync?.category_id, catId);
+      assert.equal(rowAfterResync?.tags_json, '["fatura-itau"]');
+
+      // 3. Verifica que a migration 012 foi registrada na tabela schema_migrations e reclassifica dados legados em banco real
+      const mig12 = await db.get<{ version: number; name: string }>(
+        "SELECT version, name FROM schema_migrations WHERE version = 12"
+      );
+      assert.equal(mig12?.name, "012_reclassify_open_finance_card_bill_payments");
+    } finally {
+      await app.close();
+    }
+
+    // 4. Teste dedicado da execução real da migration 012 sobre banco SQLite persistido sem a migration 12
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { createDb } = await import("./db.js");
+    const tmpFile = path.join(os.tmpdir(), `folio-mig12-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`);
+    try {
+      const db1 = await createDb(`sqlite:${tmpFile}`);
+      await db1.run("DELETE FROM schema_migrations WHERE version = 12");
+      await db1.run(
+        "INSERT INTO accounts (id, book_id, bank_id, name, type, initial_balance_cents, balance_cents, created_at) VALUES ('card_m12','b_m12',NULL,'Cartão Itaú','card',0,0,'2026-01-01')"
+      );
+      await db1.run(
+        "INSERT INTO accounts (id, book_id, bank_id, name, type, initial_balance_cents, balance_cents, created_at) VALUES ('cc_m12','b_m12',NULL,'Conta Itaú','checking',0,0,'2026-01-01')"
+      );
+      await db1.run(
+        `INSERT INTO transactions (id, book_id, account_id, refund_of_tx_id, kind, status, status_manual, description, bank_description, amount_cents, date, source, user_corrected, created_at)
+         VALUES ('tx_m12_bill','b_m12','card_m12','open_finance_credit','income','realized',1,'Pagamento Débito Automático','PAGAMENTO DÉBITO AUTOMÁTICO',1190,'2026-12-10','open_finance',0,'2026-12-10')`
+      );
+      await db1.run(
+        `INSERT INTO transactions (id, book_id, account_id, refund_of_tx_id, kind, status, status_manual, description, bank_description, amount_cents, date, source, user_corrected, created_at)
+         VALUES ('tx_m12_ref','b_m12','card_m12','open_finance_credit','income','realized',1,'Estorno de compra','Estorno de compra',19081,'2026-12-19','open_finance',0,'2026-12-19')`
+      );
+      await db1.run(
+        `INSERT INTO transactions (id, book_id, account_id, refund_of_tx_id, kind, status, status_manual, description, bank_description, amount_cents, date, source, user_corrected, created_at)
+         VALUES ('tx_m12_user_corr','b_m12','card_m12','open_finance_credit','income','realized',1,'PAGAMENTO DEBITO AUTOMATICO','PAGAMENTO DEBITO AUTOMATICO',5000,'2026-12-11','open_finance',1,'2026-12-11')`
+      );
+      await db1.run(
+        `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, bank_description, amount_cents, date, source, user_corrected, created_at)
+         VALUES ('tx_m12_checking','b_m12','cc_m12','income','realized',1,'PAGAMENTO DEBITO AUTOMATICO','PAGAMENTO DEBITO AUTOMATICO',5000,'2026-12-11','open_finance',0,'2026-12-11')`
+      );
+      await db1.close();
+
+      // Reabre: migration 012 executa e converte apenas o pagamento de fatura elegível no cartão
+      const db2 = await createDb(`sqlite:${tmpFile}`);
+      const billRow = await db2.get<Record<string, unknown>>(
+        "SELECT kind, transfer_subtype, destination_account_id, refund_of_tx_id FROM transactions WHERE id = 'tx_m12_bill'"
+      );
+      const refRow = await db2.get<Record<string, unknown>>(
+        "SELECT kind, transfer_subtype, refund_of_tx_id FROM transactions WHERE id = 'tx_m12_ref'"
+      );
+      const userCorrRow = await db2.get<Record<string, unknown>>(
+        "SELECT kind, transfer_subtype, refund_of_tx_id FROM transactions WHERE id = 'tx_m12_user_corr'"
+      );
+      const checkingRow = await db2.get<Record<string, unknown>>(
+        "SELECT kind, transfer_subtype FROM transactions WHERE id = 'tx_m12_checking'"
+      );
+      assert.equal(billRow?.kind, "transfer");
+      assert.equal(billRow?.transfer_subtype, "invoice_payment");
+      assert.equal(billRow?.destination_account_id, "card_m12");
+      assert.equal(billRow?.refund_of_tx_id, null);
+      assert.equal(refRow?.kind, "income");
+      assert.equal(refRow?.transfer_subtype, null);
+      assert.equal(refRow?.refund_of_tx_id, "open_finance_credit");
+      assert.equal(userCorrRow?.kind, "income", "Migration 012 não altera registros user_corrected = 1");
+      assert.equal(userCorrRow?.transfer_subtype, null);
+      assert.equal(checkingRow?.kind, "income", "Migration 012 não altera créditos em conta checking");
+      assert.equal(checkingRow?.transfer_subtype, null);
+      await db2.close();
+    } finally {
+      for (const suffix of ["", "-wal", "-shm"]) {
+        try {
+          fs.unlinkSync(`${tmpFile}${suffix}`);
+        } catch {
+          /* ignore */
+        }
+      }
     }
   });
 });

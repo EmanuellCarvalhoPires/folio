@@ -239,6 +239,21 @@ export interface InternalTransferCandidate {
   isPix?: boolean;
   source?: TransactionSource;
   internalTransferOverride?: InternalTransferOverride | null;
+  refundOfTransactionId?: string | null;
+  refunded?: boolean;
+  installmentNumber?: number | null;
+  installmentTotal?: number | null;
+}
+
+export interface ClassifyInternalTransfersOptions {
+  maxDayDiff?: number;
+  ownerName?: string | null;
+  cardRefundWindowDays?: number;
+}
+
+export interface InternalTransfersAnalysis {
+  scopes: Map<string, InternalTransferScope>;
+  pairedCardRefundIds: Set<string>;
 }
 
 const SYSTEM_TAG_KEYS = new Set(["open-finance", "open_finance"]);
@@ -292,12 +307,39 @@ const SAME_BANK_BILL_PAYMENT_REGEX =
   /\b(pagamento\s+((de|da)\s+)?fatura|pagto\s+((de|da)\s+)?fatura|pgto\s+((de|da)\s+)?fatura|fatura\s+((de|do)\s+)?cartao|deb(ito)?\s+aut(omatico)?\s+fatura)\b/;
 
 const SAME_BANK_RESERVE_INVEST_REGEX =
-  /\b(aplicacao|resgate)\b.*\b(rdb|cdb|lci|lca|fundo|tesouro|invest|reserva|caixinha|cofrinho|poupanca)\b|\b(guardar\s+dinheiro|dinheiro\s+guardado|resgate\s+dinheiro\s+guardado|transferencia\s+para\s+reserva|resgate\s+de\s+reserva|caixinha)\b/;
+  /\b(aplicacao|resgate)\b.*\b(rdb|cdb|lci|lca|fundo|tesouro|invest|reserva|caixinha|cofrinho|poupanca)\b|\b(compra|venda|aplicacao|resgate|aporte|retirada)\s+(de\s+|em\s+)?(renda\s+variavel|renda\s+fixa|tesouro(\s+direto)?|acoes|fii|fiis|etf|etfs|cripto|criptomoedas?|ativos|investimentos?|rdb|cdb|lci|lca|fundos?)\b|\b(guardar\s+dinheiro|dinheiro\s+guardado|resgate\s+dinheiro\s+guardado|dinheiro\s+reservado|dinheiro\s+retirado|transferencia\s+para\s+reserva|resgate\s+de\s+reserva|caixinha|cofrinho|porquinho)\b/;
+
+const SAME_BANK_YIELD_REGEX =
+  /\b(valor\s+recebido\s+de\s+investimentos?|rendimentos?|rendimento\s+de\s+conta(\s+de\s+pagamento)?|dividendos?|juros\s+sobre\s+capital(\s+proprio)?|jcp|proventos?)\b/;
 
 const TRANSFER_SIGNAL_REGEX = /\b(pix|ted|doc|transf(erencia)?)\b/;
 
 const OFFSET_SIGNAL_REGEX =
   /\b(reembolso|estorno|devoluc(ao|oes)|reclamac(ao|oes)|cancelad[oa]|debito\s+por\s+divida)\b/;
+
+const STANDALONE_CHECKING_REFUND_REGEX =
+  /\b(reembolso|estorno|devolucao\s+de\s+compra|estorno\s+de\s+compra|estorno\s+pix|devolucao\s+pix)\b/;
+
+const OWNER_PREPOSITIONS = new Set(["da", "de", "do", "dos", "das", "e"]);
+
+export function matchesAccountOwner(
+  tx: Pick<InternalTransferCandidate, "description" | "bankDescription">,
+  ownerName?: string | null
+): boolean {
+  if (!ownerName) return false;
+  const ownerTokens = normalizeForMatch(ownerName)
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 2 && !OWNER_PREPOSITIONS.has(tok));
+  if (ownerTokens.length < 2) return false;
+
+  const textTokens = new Set(
+    normalizeForMatch(getOfficialBankText(tx))
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean)
+  );
+  if (!textTokens.has(ownerTokens[0])) return false;
+  return ownerTokens.slice(1).some((surname) => textTokens.has(surname));
+}
 
 function hasTransferSignal(tx: InternalTransferCandidate): boolean {
   return Boolean(tx.isPix) || TRANSFER_SIGNAL_REGEX.test(normalizeForMatch(getOfficialBankText(tx)));
@@ -314,20 +356,128 @@ function diffDaysIso(dateA: string, dateB: string): number {
   return Math.abs(msA - msB) / 86_400_000;
 }
 
+const GENERIC_CARD_REFUND_REGEX = /^(estorno(\s+de\s+compra)?|credito|reembolso|devolucao)$/;
+
+function normalizeMerchantStem(text: string): string {
+  return normalizeForMatch(text)
+    .replace(/\b(parcela\s*)?\d{1,2}\s*\/\s*\d{1,2}\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractMerchantTokens(text: string): string[] {
+  return normalizeMerchantStem(text)
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 4);
+}
+
+function merchantsCompatible(textA: string, textB: string): boolean {
+  const stemA = normalizeMerchantStem(textA);
+  const stemB = normalizeMerchantStem(textB);
+  if (!stemA || !stemB) return false;
+  if (stemA === stemB) return true;
+  if (stemA.length >= 4 && stemB.startsWith(stemA)) return true;
+  if (stemB.length >= 4 && stemA.startsWith(stemB)) return true;
+
+  const tokA = extractMerchantTokens(textA);
+  const tokB = extractMerchantTokens(textB);
+  if (tokA.length === 0 || tokB.length === 0) return false;
+  if (tokA[0] !== tokB[0]) return false;
+
+  // Se ambos possuem um segundo token de estabelecimento (ex.: Mercadolivre*Mercadol vs Mercadolivre*Novalide),
+  // exige compatibilidade de prefixo entre eles para evitar falso positivo entre vendedores distintos.
+  if (tokA.length >= 2 && tokB.length >= 2) {
+    return tokA[1].startsWith(tokB[1]) || tokB[1].startsWith(tokA[1]);
+  }
+  return true;
+}
+
+function monthIndexIso(dateIso: string): number {
+  const [yStr, mStr] = dateIso.slice(0, 7).split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(y) || !Number.isFinite(m)) return NaN;
+  return y * 12 + (m - 1);
+}
+
 /**
- * ADR-0009: Classifica lançamentos de conta corrente como transferência interna:
- * - "same_bank": pagamento de fatura ou aplicação/resgate RDB/reserva na própria conta (neutro em todo lugar).
- * - "cross_bank": par 1-para-1 entre contas diferentes do mesmo livro (neutro em Minhas Finanças, visível no banco individual).
- * - Override manual ("internal" | "normal") tem precedência absoluta sobre a detecção automática.
+ * Encontra todas as parcelas da mesma compra parcelada no mesmo Cartão a partir de uma parcela âncora.
  */
-export function classifyInternalTransfers(
+export function findInstallmentSeriesMembers(
+  anchor: InternalTransferCandidate,
+  cardExpenses: readonly InternalTransferCandidate[]
+): InternalTransferCandidate[] {
+  const total = anchor.installmentTotal;
+  const anchorNum = anchor.installmentNumber;
+  if (total == null || total <= 1 || anchorNum == null || anchorNum < 1) {
+    return [anchor];
+  }
+
+  const anchorMonth = monthIndexIso(anchor.date);
+  const maxAmountDiff = Math.max(500, Math.round(anchor.amountCents * 0.05));
+  const anchorText = getOfficialBankText(anchor);
+
+  const bestByNum = new Map<
+    number,
+    { tx: InternalTransferCandidate; monthErr: number; amountErr: number }
+  >();
+
+  for (const tx of cardExpenses) {
+    if (tx.id === anchor.id) continue;
+    if (tx.internalTransferOverride === "normal") continue;
+    if (tx.accountId !== anchor.accountId) continue;
+    if (tx.installmentTotal !== total) continue;
+    const num = tx.installmentNumber;
+    if (num == null || num < 1 || num > total || num === anchorNum) continue;
+
+    const amountErr = Math.abs(tx.amountCents - anchor.amountCents);
+    if (amountErr > maxAmountDiff) continue;
+    if (!merchantsCompatible(anchorText, getOfficialBankText(tx))) continue;
+
+    const txMonth = monthIndexIso(tx.date);
+    if (!Number.isFinite(anchorMonth) || !Number.isFinite(txMonth)) continue;
+    const expectedMonthDiff = num - anchorNum;
+    const actualMonthDiff = txMonth - anchorMonth;
+    const monthErr = Math.abs(actualMonthDiff - expectedMonthDiff);
+    if (monthErr > 1) continue;
+
+    const prev = bestByNum.get(num);
+    if (
+      !prev ||
+      monthErr < prev.monthErr ||
+      (monthErr === prev.monthErr && amountErr < prev.amountErr) ||
+      (monthErr === prev.monthErr && amountErr === prev.amountErr && tx.date.localeCompare(prev.tx.date) < 0)
+    ) {
+      bestByNum.set(num, { tx, monthErr, amountErr });
+    }
+  }
+
+  const members: InternalTransferCandidate[] = [anchor, ...Array.from(bestByNum.values()).map((v) => v.tx)];
+  members.sort((a, b) => (a.installmentNumber ?? 0) - (b.installmentNumber ?? 0));
+  return members;
+}
+
+/**
+ * Analisa lançamentos neutros e retorna tanto o mapa de escopos quanto os IDs de créditos
+ * de cartão Open Finance que foram pareados a despesas/séries parceladas no livro.
+ */
+export function analyzeInternalTransfers(
   transactions: readonly InternalTransferCandidate[],
   accountTypeById: ReadonlyMap<string, AccountType>,
-  maxDayDiff = 2
-): Map<string, InternalTransferScope> {
+  maxDayDiffOrOpts: number | ClassifyInternalTransfersOptions = 2
+): InternalTransfersAnalysis {
+  const opts: ClassifyInternalTransfersOptions =
+    typeof maxDayDiffOrOpts === "number" ? { maxDayDiff: maxDayDiffOrOpts } : maxDayDiffOrOpts;
+  const maxDayDiff = opts.maxDayDiff ?? 2;
+  const ownerName = opts.ownerName ?? null;
+  const cardRefundWindowDays = opts.cardRefundWindowDays ?? 35;
+
   const result = new Map<string, InternalTransferScope>();
+  const pairedCardRefundIds = new Set<string>();
   const debits: InternalTransferCandidate[] = [];
   const credits: InternalTransferCandidate[] = [];
+  const cardExpenses: InternalTransferCandidate[] = [];
+  const cardRefunds: InternalTransferCandidate[] = [];
 
   for (const tx of transactions) {
     result.set(tx.id, "none");
@@ -350,10 +500,28 @@ export function classifyInternalTransfers(
     }
 
     if (tx.source !== "open_finance") continue;
-    if (accountTypeById.get(tx.accountId) !== "checking") continue;
+
+    const accType = accountTypeById.get(tx.accountId);
+    if (accType === "card") {
+      if (tx.kind === "income") {
+        if (!tx.refundOfTransactionId || tx.refundOfTransactionId === "open_finance_credit") {
+          result.set(tx.id, "offset");
+          cardRefunds.push(tx);
+        }
+      } else if (tx.kind === "expense") {
+        cardExpenses.push(tx);
+      }
+      continue;
+    }
+
+    if (accType !== "checking") continue;
 
     const norm = normalizeForMatch(getOfficialBankText(tx));
-    if (SAME_BANK_BILL_PAYMENT_REGEX.test(norm) || SAME_BANK_RESERVE_INVEST_REGEX.test(norm)) {
+    if (
+      SAME_BANK_BILL_PAYMENT_REGEX.test(norm) ||
+      SAME_BANK_RESERVE_INVEST_REGEX.test(norm) ||
+      (tx.kind === "income" && SAME_BANK_YIELD_REGEX.test(norm))
+    ) {
       result.set(tx.id, "same_bank");
       continue;
     }
@@ -365,9 +533,151 @@ export function classifyInternalTransfers(
     }
   }
 
+  // Pareamento de estornos Open Finance no Cartão com a compra original (1x ou série parcelada)
+  if (cardRefunds.length > 0 && cardExpenses.length > 0) {
+    const cardExpenseById = new Map(cardExpenses.map((e) => [e.id, e]));
+    const usedCardRefunds = new Set<string>();
+    const usedCardExpenses = new Set<string>();
+
+    // Caso A: Pareamento 1-para-1 por valor exato (estende para toda a série se casar com parcela 1/N)
+    const cardPairs: Array<{
+      refundId: string;
+      expenseId: string;
+      afterRefund: number;
+      dayDiff: number;
+      dateKey: string;
+    }> = [];
+    for (const r of cardRefunds) {
+      const rDate = r.date.slice(0, 10);
+      const rText = getOfficialBankText(r);
+      const rStem = normalizeMerchantStem(rText);
+      const isGenericRefund = !rStem || GENERIC_CARD_REFUND_REGEX.test(rStem);
+      const rMerchantText = rStem.replace(/^(estorno|reembolso|devolucao|credito)\s+(de\s+)?/, "").trim() || rText;
+      for (const e of cardExpenses) {
+        if (e.accountId !== r.accountId) continue;
+        if (e.amountCents !== r.amountCents) continue;
+        const dayDiff = diffDaysIso(e.date, r.date);
+        if (dayDiff > cardRefundWindowDays) continue;
+        if (!isGenericRefund && !merchantsCompatible(rMerchantText, getOfficialBankText(e))) continue;
+        const eDate = e.date.slice(0, 10);
+        cardPairs.push({
+          refundId: r.id,
+          expenseId: e.id,
+          afterRefund: eDate <= rDate ? 0 : 1,
+          dayDiff,
+          dateKey: eDate,
+        });
+      }
+    }
+    cardPairs.sort(
+      (a, b) => a.afterRefund - b.afterRefund || a.dayDiff - b.dayDiff || a.dateKey.localeCompare(b.dateKey)
+    );
+    for (const p of cardPairs) {
+      if (usedCardRefunds.has(p.refundId) || usedCardExpenses.has(p.expenseId)) continue;
+      usedCardRefunds.add(p.refundId);
+      pairedCardRefundIds.add(p.refundId);
+      usedCardExpenses.add(p.expenseId);
+      result.set(p.expenseId, "offset");
+
+      const matched = cardExpenseById.get(p.expenseId);
+      if (matched && matched.installmentNumber === 1 && matched.installmentTotal != null && matched.installmentTotal > 1) {
+        const pool = cardExpenses.filter((c) => c.id === matched.id || !usedCardExpenses.has(c.id));
+        const series = findInstallmentSeriesMembers(matched, pool);
+        for (const member of series) {
+          if (member.internalTransferOverride === "normal") continue;
+          usedCardExpenses.add(member.id);
+          result.set(member.id, "offset");
+        }
+      }
+    }
+
+    // Caso B: Estorno lump-sum no valor total de uma compra parcelada (tolerância <= 2.5%)
+    const lumpCandidates: Array<{
+      refundId: string;
+      anchorId: string;
+      members: InternalTransferCandidate[];
+      notFirstInstallment: number;
+      afterRefund: number;
+      relDiff: number;
+      dayDiff: number;
+      dateKey: string;
+    }> = [];
+
+    for (const r of cardRefunds) {
+      if (usedCardRefunds.has(r.id)) continue;
+      const rDate = r.date.slice(0, 10);
+      const rText = getOfficialBankText(r);
+      const rStem = normalizeMerchantStem(rText);
+      const isGenericRefund = !rStem || GENERIC_CARD_REFUND_REGEX.test(rStem);
+
+      for (const e of cardExpenses) {
+        if (usedCardExpenses.has(e.id)) continue;
+        if (e.accountId !== r.accountId) continue;
+        if (e.installmentTotal == null || e.installmentTotal <= 1) continue;
+        if (e.internalTransferOverride === "normal") continue;
+
+        const dayDiff = diffDaysIso(e.date, r.date);
+        if (dayDiff > cardRefundWindowDays) continue;
+
+        if (!isGenericRefund && !merchantsCompatible(rText, getOfficialBankText(e))) continue;
+
+        const pool = cardExpenses.filter((c) => c.id === e.id || !usedCardExpenses.has(c.id));
+        const members = findInstallmentSeriesMembers(e, pool);
+        const siblings = members.filter((m) => m.id !== e.id);
+
+        const estSingle = e.amountCents * e.installmentTotal;
+        const relDiffSingle = Math.abs(r.amountCents - estSingle) / Math.max(1, estSingle);
+
+        let relDiffSiblings = Infinity;
+        if (siblings.length > 0) {
+          const sortedSibs = siblings.map((s) => s.amountCents).sort((a, b) => a - b);
+          const siblingTypicalCents = sortedSibs[Math.floor(sortedSibs.length / 2)];
+          const estWithSiblings = e.amountCents + (e.installmentTotal - 1) * siblingTypicalCents;
+          relDiffSiblings = Math.abs(r.amountCents - estWithSiblings) / Math.max(1, estWithSiblings);
+        }
+
+        const relDiff = Math.min(relDiffSingle, relDiffSiblings);
+        if (relDiff > 0.025) continue;
+
+        const eDate = e.date.slice(0, 10);
+        lumpCandidates.push({
+          refundId: r.id,
+          anchorId: e.id,
+          members,
+          notFirstInstallment: e.installmentNumber === 1 ? 0 : 1,
+          afterRefund: eDate <= rDate ? 0 : 1,
+          relDiff,
+          dayDiff,
+          dateKey: eDate,
+        });
+      }
+    }
+
+    lumpCandidates.sort(
+      (a, b) =>
+        a.notFirstInstallment - b.notFirstInstallment ||
+        a.afterRefund - b.afterRefund ||
+        a.relDiff - b.relDiff ||
+        a.dayDiff - b.dayDiff ||
+        a.dateKey.localeCompare(b.dateKey)
+    );
+
+    for (const c of lumpCandidates) {
+      if (usedCardRefunds.has(c.refundId) || usedCardExpenses.has(c.anchorId)) continue;
+      usedCardRefunds.add(c.refundId);
+      pairedCardRefundIds.add(c.refundId);
+      for (const m of c.members) {
+        if (usedCardExpenses.has(m.id) || m.internalTransferOverride === "normal") continue;
+        usedCardExpenses.add(m.id);
+        result.set(m.id, "offset");
+      }
+    }
+  }
+
   interface PairCandidate {
     debitId: string;
     creditId: string;
+    bothHaveSignal: number;
     dayDiff: number;
     dateKey: string;
   }
@@ -495,6 +805,16 @@ export function classifyInternalTransfers(
     }
   }
 
+  // Reembolso/estorno avulso em Conta corrente Open Finance (sem débito pareado na janela)
+  for (const c of credits) {
+    if (usedOffsetIds.has(c.id)) continue;
+    const norm = normalizeForMatch(getOfficialBankText(c));
+    if (STANDALONE_CHECKING_REFUND_REGEX.test(norm)) {
+      usedOffsetIds.add(c.id);
+      result.set(c.id, "offset");
+    }
+  }
+
   // ADR-0009: Pareamento 1-para-1 entre contas diferentes do mesmo livro (cross_bank)
   const crossDebits = debits.filter((d) => !usedOffsetIds.has(d.id));
   const creditsWithSignal = credits
@@ -509,11 +829,19 @@ export function classifyInternalTransfers(
       const dayDiff = diffDaysIso(d.date, c.date);
       if (dayDiff > maxDayDiff) continue;
       if (!dHasSignal && !cHasSignal) continue;
-      pairs.push({ debitId: d.id, creditId: c.id, dayDiff, dateKey: d.date });
+      pairs.push({
+        debitId: d.id,
+        creditId: c.id,
+        bothHaveSignal: dHasSignal && cHasSignal ? 0 : 1,
+        dayDiff,
+        dateKey: d.date,
+      });
     }
   }
 
-  pairs.sort((a, b) => a.dayDiff - b.dayDiff || a.dateKey.localeCompare(b.dateKey));
+  pairs.sort(
+    (a, b) => a.bothHaveSignal - b.bothHaveSignal || a.dayDiff - b.dayDiff || a.dateKey.localeCompare(b.dateKey)
+  );
 
   const usedDebits = new Set<string>();
   const usedCredits = new Set<string>();
@@ -525,19 +853,52 @@ export function classifyInternalTransfers(
     result.set(p.creditId, "cross_bank");
   }
 
-  return result;
+  // Titularidade própria quando falta a outra ponta (ex.: banco externo não conectado ao Open Finance)
+  if (ownerName) {
+    for (const d of crossDebits) {
+      if (usedDebits.has(d.id)) continue;
+      if (hasTransferSignal(d) && matchesAccountOwner(d, ownerName)) {
+        result.set(d.id, "cross_bank");
+      }
+    }
+    for (const { tx: c, hasSignal } of creditsWithSignal) {
+      if (usedCredits.has(c.id)) continue;
+      if (hasSignal && matchesAccountOwner(c, ownerName)) {
+        result.set(c.id, "cross_bank");
+      }
+    }
+  }
+
+  return { scopes: result, pairedCardRefundIds };
 }
 
 /**
- * ADR-0009: Indica se um lançamento deve ficar fora de Receitas/Despesas (indo para Transferências)
- * na visão informada ("all" = Minhas Finanças, "bank" = banco individual).
+ * ADR-0009 / ADR-0010: Classifica lançamentos neutros (transferências internas, investimentos, rendimentos e estornos):
+ * - "same_bank": pagamento de fatura, aplicação/resgate de investimento/reserva ou rendimento na própria conta.
+ * - "cross_bank": par 1-para-1 entre contas próprias ou transferência com titularidade do próprio dono do livro.
+ * - "offset": anulação na mesma conta (1-para-1/1-para-2/2-para-1), reembolso avulso em CC ou estorno Open Finance no cartão (com ou sem compra/série pareada).
+ * - Override manual ("internal" | "same_bank" | "normal") tem precedência absoluta sobre a detecção automática.
+ */
+export function classifyInternalTransfers(
+  transactions: readonly InternalTransferCandidate[],
+  accountTypeById: ReadonlyMap<string, AccountType>,
+  maxDayDiffOrOpts: number | ClassifyInternalTransfersOptions = 2
+): Map<string, InternalTransferScope> {
+  return analyzeInternalTransfers(transactions, accountTypeById, maxDayDiffOrOpts).scopes;
+}
+
+/**
+ * Indica se um lançamento deve ficar fora de Receitas/Despesas (indo para Neutros)
+ * em qualquer visão ("all" = Minhas Finanças ou "bank" = Banco individual).
  */
 export function isTransactionNeutralizedInView(
   tx: { kind: TransactionKind; internalTransferScope?: InternalTransferScope },
-  viewScope: TransactionViewScope
+  _viewScope: TransactionViewScope
 ): boolean {
   if (tx.kind === "transfer") return true;
-  if (tx.internalTransferScope === "same_bank" || tx.internalTransferScope === "offset") return true;
-  if (tx.internalTransferScope === "cross_bank") return viewScope === "all";
-  return false;
+  return (
+    tx.internalTransferScope === "same_bank" ||
+    tx.internalTransferScope === "offset" ||
+    tx.internalTransferScope === "cross_bank"
+  );
 }

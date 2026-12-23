@@ -635,7 +635,18 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
     allowRegistration: true,
   });
 
-  // 1. Cria usuário, livro, banco, CC (R$ 5.000) e Cartão (limite R$ 3.000, fecha 10, vence 17)
+  // Datas relativas ao relógio atual (closingDay 31 + dueDay 5 garante vencimento no mês seguinte -> fatura sempre "open")
+  const now = new Date();
+  const curYear = now.getUTCFullYear();
+  const curMonth = now.getUTCMonth() + 1;
+  const curDay = now.getUTCDate();
+  const lastDayOfMonth = new Date(Date.UTC(curYear, curMonth, 0)).getUTCDate();
+  const curYm = `${curYear}-${String(curMonth).padStart(2, "0")}`;
+  const isLastDayOfMonth = curDay >= lastDayOfMonth;
+  const realizedDate = `${curYm}-${String(Math.min(curDay, Math.max(1, lastDayOfMonth - 1))).padStart(2, "0")}`;
+  const futureDate = isLastDayOfMonth ? realizedDate : `${curYm}-${String(lastDayOfMonth).padStart(2, "0")}`;
+
+  // 1. Cria usuário, livro, banco, CC (R$ 5.000) e Cartão (limite R$ 3.000, fecha 31, vence 5 do mês seguinte)
   const reg = await app.inject({
     method: "POST",
     url: "/api/auth/register",
@@ -679,11 +690,11 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
     method: "POST",
     url: `/api/books/${bookId}/accounts`,
     headers: { authorization: `Bearer ${jwt}` },
-    payload: { name: "Nubank Ultravioleta", type: "card", bankId, limitCents: 300000, closingDay: 10, dueDay: 17, last4: "4829" },
+    payload: { name: "Nubank Ultravioleta", type: "card", bankId, limitCents: 300000, closingDay: 31, dueDay: 5, last4: "4829" },
   });
   const cardId = cardRes.json().account.id as string;
 
-  // 2. Compra parcelada de R$ 1.200 em 4x (R$ 300/mês) em 2026-12-05 -> NÃO debita CC, consome R$ 1.200 do limite!
+  // 2. Compra parcelada de R$ 1.200 em 4x (R$ 300/mês) -> NÃO debita CC, consome R$ 1.200 do limite!
   const buy = await app.inject({
     method: "POST",
     url: `/api/books/${bookId}/transactions`,
@@ -693,7 +704,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
       kind: "expense",
       description: "Notebook",
       amountCents: 120000,
-      date: "2026-12-05",
+      date: realizedDate,
       installments: 4,
     },
   });
@@ -704,7 +715,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   const ov1 = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -716,14 +727,14 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   assert.equal(ov1.patrimony.liquidityCents, 600000); // 5000 + 1000
   assert.equal(ov1.patrimony.liabilitiesCents, 120000);
   assert.equal(ov1.patrimony.netWorthCents, 480000); // 6000 - 1200
-  assert.equal(ov1.summary.expenseCents, 30000); // 1a parcela em dez/2026 (efetivada)
+  assert.equal(ov1.summary.expenseCents, 30000); // 1a parcela no mês atual (efetivada)
 
-  // 3. Pagamento parcial da fatura de dez/2026 (R$ 200 saindo da Nubank CC) -> sem duplicar despesa!
+  // 3. Pagamento parcial da fatura do ciclo atual (R$ 200 saindo da Nubank CC) -> sem duplicar despesa!
   const pay1 = await app.inject({
     method: "POST",
-    url: `/api/books/${bookId}/invoices/${cardId}/2026-12/pay`,
+    url: `/api/books/${bookId}/invoices/${cardId}/${curYm}/pay`,
     headers: { authorization: `Bearer ${jwt}` },
-    payload: { sourceAccountId: ccId, amountCents: 20000, date: "2026-12-07" },
+    payload: { sourceAccountId: ccId, amountCents: 20000, date: realizedDate },
   });
   assert.equal(pay1.statusCode, 200);
   assert.equal(pay1.json().invoice.paidCents, 20000);
@@ -733,7 +744,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   const ov2 = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -745,14 +756,14 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   // Reabrir fatura devolve R$ 200 à Nubank CC
   const reopen = await app.inject({
     method: "POST",
-    url: `/api/books/${bookId}/invoices/${cardId}/2026-12/reopen`,
+    url: `/api/books/${bookId}/invoices/${cardId}/${curYm}/reopen`,
     headers: { authorization: `Bearer ${jwt}` },
   });
   assert.equal(reopen.statusCode, 200);
   const ovReopen = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -763,14 +774,14 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
     method: "POST",
     url: `/api/books/${bookId}/transactions/${firstParcelId}/refund`,
     headers: { authorization: `Bearer ${jwt}` },
-    payload: { amountCents: 10000, date: "2026-12-06" },
+    payload: { amountCents: 10000, date: realizedDate },
   });
   assert.equal(partRef.statusCode, 200);
   assert.equal(partRef.json().transaction.refunded, false); // parcial ainda não marca total
   const ovRef = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -788,7 +799,8 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
       kind: "expense",
       description: "Conta futura",
       amountCents: 50000,
-      date: "2026-12-28",
+      date: futureDate,
+      ...(isLastDayOfMonth ? { status: "pending" } : {}),
     },
   });
   const futureTxId = futureTx.json().transaction.id as string;
@@ -797,7 +809,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   const ovFut = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -816,7 +828,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   const ovEff = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -828,7 +840,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
     method: "POST",
     url: `/api/books/${bookId}/transfers`,
     headers: { authorization: `Bearer ${jwt}` },
-    payload: { sourceAccountId: ccId, destinationAccountId: cc2Id, amountCents: 50000, date: "2026-12-07" },
+    payload: { sourceAccountId: ccId, destinationAccountId: cc2Id, amountCents: 50000, date: realizedDate },
   });
   const trId = tr.json().id as string;
   await app.inject({
@@ -839,7 +851,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
   const ovAfterDelTr = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -859,7 +871,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
       currentCents: 100000,
       fundingMode: "apply_from_checking",
       checkingAccountId: ccId,
-      date: "2026-12-07",
+      date: realizedDate,
     },
   });
   assert.equal(invRes.statusCode, 201);
@@ -875,13 +887,13 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
     method: "POST",
     url: `/api/books/${bookId}/investments/${invId}/redeem`,
     headers: { authorization: `Bearer ${jwt}` },
-    payload: { amountCents: 50000, checkingAccountId: ccId, date: "2026-12-07" },
+    payload: { amountCents: 50000, checkingAccountId: ccId, date: realizedDate },
   });
 
   const ovInv = (
     await app.inject({
       method: "GET",
-      url: `/api/books/${bookId}/overview?year=2026&month=12`,
+      url: `/api/books/${bookId}/overview?year=${curYear}&month=${curMonth}`,
       headers: { authorization: `Bearer ${jwt}` },
     })
   ).json();
@@ -916,7 +928,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
       method: "tools/call",
       params: {
         name: "pagar_fatura",
-        arguments: { book: "Real", cardName: "Nubank Ultravioleta", cycle: "2026-12", sourceAccountName: "Itaú CC" },
+        arguments: { book: "Real", cardName: "Nubank Ultravioleta", cycle: curYm, sourceAccountName: "Itaú CC" },
       },
     },
   });
@@ -948,7 +960,7 @@ test("Modelo bancário real (ADR-0002 + ADR-0008): cartão, limite parcelado, pa
       kind: "expense",
       description: "Assinatura Streaming",
       amountCents: 5000,
-      date: "2026-12-07",
+      date: realizedDate,
       recurring: true,
     },
   });
@@ -1169,4 +1181,302 @@ test("Saldo real (ADR-0002 + ADR-0008): gasto no cartão não debita Conta corre
   assert.equal(afterFutures!.balance_cents, beforeNu!.balance_cents);
 
   await app.close();
+});
+
+test("listTransactionsRange expande janela para parear transferência na virada do mês, estorno entre meses e titularidade própria", async () => {
+  const { app, db } = await createApp({
+    nodeEnv: "test",
+    databaseUrl: "sqlite::memory:",
+    jwtSecret: "test-jwt-secret-range-window-32-ch",
+    allowRegistration: true,
+    seedDemo: false,
+    rateLimitEnabled: false,
+    openFinanceDailySyncEnabled: false,
+  });
+
+  try {
+    const reg = await app.inject({
+      method: "POST",
+      url: "/api/auth/register",
+      payload: { name: "Emanuell Carvalho Pires", email: "range-test@folio.app", password: "SenhaForte123!" },
+    });
+    const jwt = reg.json().token as string;
+    const authHeaders = { authorization: `Bearer ${jwt}` };
+
+    const bookId = (
+      await app.inject({
+        method: "POST",
+        url: "/api/books",
+        headers: authHeaders,
+        payload: { name: "Pessoal", type: "individual", color: "#0D6E6B" },
+      })
+    ).json().book.id as string;
+
+    const nuBankId = (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookId}/banks`,
+        headers: authHeaders,
+        payload: { name: "Nubank", slug: "nubank", monogram: "NU", color: "#8B2CE2" },
+      })
+    ).json().bank.id as string;
+
+    const itauBankId = (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookId}/banks`,
+        headers: authHeaders,
+        payload: { name: "Itaú", slug: "itau", monogram: "IT", color: "#D96000" },
+      })
+    ).json().bank.id as string;
+
+    const nuCcId = (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookId}/accounts`,
+        headers: authHeaders,
+        payload: { name: "Conta Nubank", type: "checking", bankId: nuBankId, balanceCents: 0 },
+      })
+    ).json().account.id as string;
+
+    const itauCcId = (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookId}/accounts`,
+        headers: authHeaders,
+        payload: { name: "Conta Itaú", type: "checking", bankId: itauBankId, balanceCents: 0 },
+      })
+    ).json().account.id as string;
+
+    const nuCardId = (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookId}/accounts`,
+        headers: authHeaders,
+        payload: { name: "Cartão Nubank", type: "card", bankId: nuBankId, limitCents: 500000, closingDay: 10, dueDay: 17 },
+      })
+    ).json().account.id as string;
+
+    // 1. Transferência cruzando virada do mês (30/11 saída Itaú -> 01/12 entrada Nubank)
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, bank_description, amount_cents, date, is_pix, source, created_at)
+       VALUES ('tx_nov_out', $1, $2, 'expense', 'realized', 1, 'Pix enviado', 'Pix enviado', 50000, '2026-11-30', 1, 'open_finance', '2026-11-30T23:50:00Z')`,
+      [bookId, itauCcId]
+    );
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, bank_description, amount_cents, date, is_pix, source, created_at)
+       VALUES ('tx_dez_in', $1, $2, 'income', 'realized', 1, 'Transferência Recebida', 'Transferência Recebida', 50000, '2026-12-01', 1, 'open_finance', '2026-12-01T00:05:00Z')`,
+      [bookId, nuCcId]
+    );
+
+    // 2. Compra cartão em 20/11 + estorno em 05/12 (15 dias, meses diferentes)
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, bank_description, amount_cents, date, source, created_at)
+       VALUES ('tx_card_nov_buy', $1, $2, 'expense', 'realized', 1, 'Loja Online', 'Loja Online', 19081, '2026-11-20', 'open_finance', '2026-11-20T12:00:00Z')`,
+      [bookId, nuCardId]
+    );
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, refund_of_tx_id, kind, status, status_manual, description, bank_description, amount_cents, date, source, created_at)
+       VALUES ('tx_card_dez_ref', $1, $2, 'open_finance_credit', 'income', 'realized', 1, 'Estorno de compra', 'Estorno de compra', 19081, '2026-12-05', 'open_finance', '2026-12-05T12:00:00Z')`,
+      [bookId, nuCardId]
+    );
+
+    // 3. Transferência solitária com titularidade própria em dezembro
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, kind, status, status_manual, description, bank_description, amount_cents, date, is_pix, source, created_at)
+       VALUES ('tx_dez_owner', $1, $2, 'income', 'realized', 1, 'Transferência Recebida|EMANUELL CARVALHO PIRES', 'Transferência Recebida|EMANUELL CARVALHO PIRES', 80000, '2026-12-08', 1, 'open_finance', '2026-12-08T12:00:00Z')`,
+      [bookId, nuCcId]
+    );
+
+    // Consulta somente dezembro (from=2026-12-01&to=2026-12-31)
+    const dezRes = await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/transactions?from=2026-12-01&to=2026-12-31`,
+      headers: authHeaders,
+    });
+    assert.equal(dezRes.statusCode, 200);
+    const dezTxs = dezRes.json().transactions as Array<{ id: string; internalTransferScope?: string }>;
+    assert.deepEqual(
+      dezTxs.map((t) => t.id).sort(),
+      ["tx_card_dez_ref", "tx_dez_in", "tx_dez_owner"],
+      "Deve retornar apenas transações dentro do intervalo [from, to]"
+    );
+    assert.equal(dezTxs.find((t) => t.id === "tx_dez_in")?.internalTransferScope, "cross_bank");
+    assert.equal(dezTxs.find((t) => t.id === "tx_card_dez_ref")?.internalTransferScope, "offset");
+    assert.equal(dezTxs.find((t) => t.id === "tx_dez_owner")?.internalTransferScope, "cross_bank");
+
+    // Consulta somente novembro (from=2026-11-01&to=2026-11-30) -> vê o par de dezembro!
+    const novRes = await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/transactions?from=2026-11-01&to=2026-11-30`,
+      headers: authHeaders,
+    });
+    assert.equal(novRes.statusCode, 200);
+    const novTxs = novRes.json().transactions as Array<{ id: string; internalTransferScope?: string }>;
+    assert.equal(novTxs.find((t) => t.id === "tx_nov_out")?.internalTransferScope, "cross_bank");
+    assert.equal(novTxs.find((t) => t.id === "tx_card_nov_buy")?.internalTransferScope, "offset");
+
+    // 4. Estorno manual parcial no cartão (compra R$ 300 - estorno parcial R$ 100 = R$ 200 em Despesas e R$ 0 em Receitas)
+    const buyCard = await app.inject({
+      method: "POST",
+      url: `/api/books/${bookId}/transactions`,
+      headers: authHeaders,
+      payload: {
+        accountId: nuCardId,
+        kind: "expense",
+        description: "Notebook Manual",
+        amountCents: 30000,
+        date: "2026-10-05",
+      },
+    });
+    assert.equal(buyCard.statusCode, 201);
+    const buyCardId = buyCard.json().transaction.id as string;
+
+    const partRef = await app.inject({
+      method: "POST",
+      url: `/api/books/${bookId}/transactions/${buyCardId}/refund`,
+      headers: authHeaders,
+      payload: { amountCents: 10000, date: "2026-10-06" },
+    });
+    assert.equal(partRef.statusCode, 200);
+    assert.equal(partRef.json().transaction.refunded, false);
+
+    const ovOct = (
+      await app.inject({
+        method: "GET",
+        url: `/api/books/${bookId}/overview?year=2026&month=10`,
+        headers: authHeaders,
+      })
+    ).json();
+    assert.equal(ovOct.summary.incomeCents, 0, "Estorno parcial manual não infla Receitas");
+    assert.equal(ovOct.summary.expenseCents, 20000, "Estorno parcial manual abate Despesas (300 - 100 = 200)");
+    assert.equal(ovOct.invoices[0].totalCents, 20000, "Estorno parcial manual abate Fatura");
+
+    // 5. Fatura e listTransactionsRange para compra parcelada 18x com estorno total lump-sum no Cartão (Mercado Pago)
+    const mpBankId = (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookId}/banks`,
+        headers: authHeaders,
+        payload: { name: "Mercado Pago", slug: "mp", monogram: "MP", color: "#0069A8" },
+      })
+    ).json().bank.id as string;
+
+    const mpCardId = (
+      await app.inject({
+        method: "POST",
+        url: `/api/books/${bookId}/accounts`,
+        headers: authHeaders,
+        payload: { name: "Cartão MP", type: "card", bankId: mpBankId, limitCents: 300000, closingDay: 27, dueDay: 4 },
+      })
+    ).json().account.id as string;
+
+    // Parcelas 1/18 (11/12 R$ 121,58) + 2/18..12/18 (2027-01..2027-11 R$ 121,46) + Estorno lump-sum (18/12 +R$ 2.175,47)
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, bank_description, amount_cents, date, installment_number, installment_total, source, created_at)
+       VALUES ('mp_c_p1', $1, $2, '2026-12', 'expense', 'realized', 1, 'MERCADOLIVRE*MERCADOLIVRE', 'MERCADOLIVRE*MERCADOLIVRE', 12158, '2026-12-11', 1, 18, 'open_finance', '2026-12-11T12:00:00Z')`,
+      [bookId, mpCardId]
+    );
+    for (let i = 2; i <= 12; i++) {
+      const mm = String(i - 1).padStart(2, "0"); // 01..11
+      const ck = `2027-${mm}`;
+      await db.run(
+        `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, bank_description, amount_cents, date, installment_number, installment_total, source, created_at)
+         VALUES ($1, $2, $3, $4, 'expense', 'realized', 1, 'MERCADOLIVRE*MERC', 'MERCADOLIVRE*MERC', 12146, $5, $6, 18, 'open_finance', $7)`,
+        [`mp_c_p${i}`, bookId, mpCardId, ck, `${ck}-11`, i, `${ck}-11T12:00:00Z`]
+      );
+    }
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, refund_of_tx_id, invoice_cycle_key, kind, status, status_manual, description, bank_description, amount_cents, date, source, created_at)
+       VALUES ('mp_c_lump_ref', $1, $2, 'open_finance_credit', '2026-12', 'income', 'realized', 1, 'MERCADOLIVRE*MERCADOLIVRE', 'MERCADOLIVRE*MERCADOLIVRE', 217547, '2026-12-18', 'open_finance', '2026-12-18T12:00:00Z')`,
+      [bookId, mpCardId]
+    );
+    // Gastos reais de Dez/26 e Jan/27 no MP: R$ 9,90 + R$ 33,95 = R$ 43,85 em cada ciclo
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, bank_description, amount_cents, date, source, created_at)
+       VALUES ('mp_c_real_dec1', $1, $2, '2026-12', 'expense', 'realized', 1, 'MP*MELIMAIS', 'MP*MELIMAIS', 990, '2026-12-05', 'open_finance', '2026-12-05T12:00:00Z')`,
+      [bookId, mpCardId]
+    );
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, bank_description, amount_cents, date, installment_number, installment_total, source, created_at)
+       VALUES ('mp_c_real_dec2', $1, $2, '2026-12', 'expense', 'realized', 1, 'MERCADOLIVRE*MERC', 'MERCADOLIVRE*MERC', 3395, '2026-12-12', 3, 8, 'open_finance', '2026-12-12T12:00:00Z')`,
+      [bookId, mpCardId]
+    );
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, bank_description, amount_cents, date, source, created_at)
+       VALUES ('mp_c_real_jan1', $1, $2, '2027-01', 'expense', 'realized', 1, 'MP*MELIMAIS', 'MP*MELIMAIS', 990, '2027-01-05', 'open_finance', '2027-01-05T12:00:00Z')`,
+      [bookId, mpCardId]
+    );
+    await db.run(
+      `INSERT INTO transactions (id, book_id, account_id, invoice_cycle_key, kind, status, status_manual, description, bank_description, amount_cents, date, installment_number, installment_total, source, created_at)
+       VALUES ('mp_c_real_jan2', $1, $2, '2027-01', 'expense', 'realized', 1, 'MERCADOLIVRE*MERC', 'MERCADOLIVRE*MERC', 3395, '2027-01-12', 4, 8, 'open_finance', '2027-01-12T12:00:00Z')`,
+      [bookId, mpCardId]
+    );
+
+    const invDecRes = await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/invoices?cycle=2026-12`,
+      headers: authHeaders,
+    });
+    assert.equal(invDecRes.statusCode, 200);
+    const mpInvDec = (invDecRes.json().invoices as Array<{ cardId: string; totalCents: number }>).find(
+      (i) => i.cardId === mpCardId
+    );
+    assert.equal(mpInvDec?.totalCents, 4385, "Fatura MP Dez/26 deve somar R$ 43,85 (sem 1/18 cancelada e sem crédito lump-sum zerar)");
+
+    const invJanRes = await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/invoices?cycle=2027-01`,
+      headers: authHeaders,
+    });
+    assert.equal(invJanRes.statusCode, 200);
+    const mpInvJan = (invJanRes.json().invoices as Array<{ cardId: string; totalCents: number }>).find(
+      (i) => i.cardId === mpCardId
+    );
+    assert.equal(mpInvJan?.totalCents, 4385, "Fatura MP Jan/27 deve somar R$ 43,85 (sem 2/18 cancelada)");
+
+    // listTransactionsRange para 2027-06 (6 meses após o estorno) ainda classifica parcela 7/18 como offset
+    const junRes = await app.inject({
+      method: "GET",
+      url: `/api/books/${bookId}/transactions?from=2027-06-01&to=2027-06-30`,
+      headers: authHeaders,
+    });
+    assert.equal(junRes.statusCode, 200);
+    const junTxs = junRes.json().transactions as Array<{ id: string; internalTransferScope?: string }>;
+    assert.equal(junTxs.find((t) => t.id === "mp_c_p7")?.internalTransferScope, "offset");
+
+    // 6. PATCH /internal-transfer funciona em despesa de cartão (neutraliza e tira da fatura; null restaura)
+    const neutCardExp = await app.inject({
+      method: "PATCH",
+      url: `/api/books/${bookId}/transactions/mp_c_real_dec1/internal-transfer`,
+      headers: authHeaders,
+      payload: { override: "same_bank" },
+    });
+    assert.equal(neutCardExp.statusCode, 200);
+    assert.equal(neutCardExp.json().transaction.internalTransferScope, "same_bank");
+
+    const invDecAfterNeut = (
+      await app.inject({
+        method: "GET",
+        url: `/api/books/${bookId}/invoices?cycle=2026-12`,
+        headers: authHeaders,
+      })
+    ).json().invoices as Array<{ cardId: string; totalCents: number }>;
+    assert.equal(
+      invDecAfterNeut.find((i) => i.cardId === mpCardId)?.totalCents,
+      3395,
+      "Despesa de cartão marcada como same_bank sai do total da fatura"
+    );
+
+    const unneutCardExp = await app.inject({
+      method: "PATCH",
+      url: `/api/books/${bookId}/transactions/mp_c_real_dec1/internal-transfer`,
+      headers: authHeaders,
+      payload: { override: null },
+    });
+    assert.equal(unneutCardExp.statusCode, 200);
+    assert.equal(unneutCardExp.json().transaction.internalTransferScope, "none");
+  } finally {
+    await app.close();
+  }
 });

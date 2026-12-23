@@ -447,6 +447,38 @@ async function runMigrations(db: DbClient): Promise<void> {
         );
       },
     },
+    {
+      version: 12,
+      name: "012_reclassify_open_finance_card_bill_payments",
+      up: async (tx) => {
+        const billPayRe =
+          /\b(pagamento\s+(recebido|de\s+fatura|da\s+fatura|fatura|efetuado|cartao|debito\s+automatico|em\s+conta|pix|boleto|internet)|pagto\s+(da\s+|de\s+)?fatura|pgto\s+(da\s+|de\s+)?fatura|debito\s+automatico|credit\s+card\s+payment|bill\s+payment)\b/i;
+        const rows = await tx.query<{ id: string; account_id: string; desc_text: string }>(
+          `SELECT t.id, t.account_id, COALESCE(t.bank_description, t.description) AS desc_text
+           FROM transactions t
+           INNER JOIN accounts a ON a.id = t.account_id
+           WHERE t.source = 'open_finance'
+             AND t.user_corrected = 0
+             AND t.kind = 'income'
+             AND a.type = 'card'`
+        );
+        for (const r of rows) {
+          const norm = String(r.desc_text || "")
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "");
+          if (!billPayRe.test(norm)) continue;
+          await tx.run(
+            `UPDATE transactions
+             SET kind = 'transfer',
+                 transfer_subtype = 'invoice_payment',
+                 destination_account_id = $1,
+                 refund_of_tx_id = NULL
+             WHERE id = $2`,
+            [String(r.account_id), String(r.id)]
+          );
+        }
+      },
+    },
   ];
 
   for (const m of migrations) {

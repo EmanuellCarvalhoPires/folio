@@ -327,7 +327,7 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
               }
 
               const existing = await tx.get<Record<string, unknown>>(
-                "SELECT id, source, user_corrected, status, amount_cents, description, bank_description, date, invoice_cycle_key FROM transactions WHERE book_id = $1 AND external_id = $2",
+                "SELECT id, source, user_corrected, kind, transfer_subtype, destination_account_id, refund_of_tx_id, status, amount_cents, description, bank_description, date, invoice_cycle_key FROM transactions WHERE book_id = $1 AND external_id = $2",
                 [bookId, classified.externalId]
               );
 
@@ -338,6 +338,10 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
                   accSkipped += 1;
                   continue;
                 }
+                const existingKind = String(existing.kind);
+                const existingTransferSubtype = existing.transfer_subtype ? String(existing.transfer_subtype) : null;
+                const existingDestAcc = existing.destination_account_id ? String(existing.destination_account_id) : null;
+                const existingRefundOf = existing.refund_of_tx_id ? String(existing.refund_of_tx_id) : null;
                 const existingCycle = existing.invoice_cycle_key ? String(existing.invoice_cycle_key) : null;
                 const existingBankDesc = existing.bank_description
                   ? String(existing.bank_description)
@@ -350,6 +354,10 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
                   : classified.description;
 
                 const changed =
+                  existingKind !== classified.kind ||
+                  existingTransferSubtype !== classified.transferSubtype ||
+                  existingDestAcc !== classified.destinationAccountId ||
+                  existingRefundOf !== classified.refundOfTxId ||
                   String(existing.status) !== classified.status ||
                   Number(existing.amount_cents) !== classified.amountCents ||
                   existingBankDesc !== classified.description ||
@@ -361,10 +369,15 @@ export function createLedgerOpenFinanceSeam(deps: LedgerOpenFinanceDeps): Ledger
                 if (changed) {
                   await tx.run(
                     `UPDATE transactions
-                     SET status = $1, status_manual = 1, amount_cents = $2, description = $3, bank_description = $4,
-                         date = $5, is_pix = $6, installment_number = $7, installment_total = $8, invoice_cycle_key = $9
-                     WHERE id = $10`,
+                     SET kind = $1, transfer_subtype = $2, destination_account_id = $3, refund_of_tx_id = $4,
+                         status = $5, status_manual = 1, amount_cents = $6, description = $7, bank_description = $8,
+                         date = $9, is_pix = $10, installment_number = $11, installment_total = $12, invoice_cycle_key = $13
+                     WHERE id = $14`,
                     [
+                      classified.kind,
+                      classified.transferSubtype,
+                      classified.destinationAccountId,
+                      classified.refundOfTxId,
                       classified.status,
                       classified.amountCents,
                       nextDescription,

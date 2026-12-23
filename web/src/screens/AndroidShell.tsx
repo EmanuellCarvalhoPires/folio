@@ -1,12 +1,13 @@
 import { useMemo, useState } from "react";
 import { ArrowDownRight, ArrowUpRight, ChevronDown, Plus, Search, ShoppingBag, Wallet, X } from "lucide-react";
-import { formatBRL, type Transaction } from "@folio/shared";
+import { formatBRL, isTransactionNeutralizedInView, type Transaction, type TransactionViewScope } from "@folio/shared";
 import { useApp } from "../context/AppContext";
 import { BANK_STYLES } from "../components/BankCard";
 import { BankChip } from "../components/BankChip";
 import { DonutChart } from "../components/DonutChart";
 import { EmptyState, ErrorCard, MonthSkeleton } from "../components/States";
 import { YearMonthBar } from "../components/YearMonthBar";
+import { getBankFilterKey } from "../domain/monthView";
 
 /**
  * Experiência Android Enxuto (390px) orientada pelo Simple Finances (ADR-0004):
@@ -43,21 +44,55 @@ export function AndroidShell({
   const accById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const catById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
 
-  const filtered = useMemo(() => {
+  const viewScope: TransactionViewScope = activeBankFilter !== "todos" ? "bank" : "all";
+
+  const bankScopedTxs = useMemo(() => {
+    if (activeBankFilter === "todos") return transactions;
     return transactions.filter((t) => {
-      if (t.kind !== tab) return false;
-      if (activeBankFilter !== "todos") {
-        const acc = accById.get(t.accountId);
-        const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
-        if (activeBankFilter === "carteira" ? acc?.type !== "wallet" : bank?.slug !== activeBankFilter) return false;
+      const acc = accById.get(t.accountId);
+      const bank = acc?.bankId ? bankById.get(acc.bankId) : null;
+      if (activeBankFilter === "carteira") return acc?.type === "wallet";
+      return Boolean(bank && (getBankFilterKey(bank) === activeBankFilter || bank.id === activeBankFilter));
+    });
+  }, [transactions, activeBankFilter, accById, bankById]);
+
+  const tabCounts = useMemo(() => {
+    let expense = 0;
+    let income = 0;
+    let neutral = 0;
+    for (const t of bankScopedTxs) {
+      if (isTransactionNeutralizedInView(t, viewScope)) {
+        neutral += 1;
+      } else if (t.kind === "expense" || (t.kind === "income" && Boolean(t.refundOfTransactionId))) {
+        expense += 1;
+      } else if (t.kind === "income") {
+        income += 1;
       }
-      if (query.trim()) {
-        const q = query.trim().toLowerCase();
-        if (!t.description.toLowerCase().includes(q)) return false;
+    }
+    return { expense, income, neutral };
+  }, [bankScopedTxs, viewScope]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return bankScopedTxs.filter((t) => {
+      const isNeutral = isTransactionNeutralizedInView(t, viewScope);
+      if (tab === "transfer") {
+        if (!isNeutral) return false;
+      } else if (tab === "income") {
+        if (t.kind !== "income" || Boolean(t.refundOfTransactionId) || isNeutral) return false;
+      } else {
+        if (isNeutral || !(t.kind === "expense" || (t.kind === "income" && Boolean(t.refundOfTransactionId)))) {
+          return false;
+        }
+      }
+      if (q) {
+        if (!t.description.toLowerCase().includes(q) && !(t.bankDescription || "").toLowerCase().includes(q)) {
+          return false;
+        }
       }
       return true;
     });
-  }, [transactions, tab, activeBankFilter, query, accById, bankById]);
+  }, [bankScopedTxs, tab, viewScope, query]);
 
   return (
     <div className="min-h-dvh bg-folio-bg pb-24 overflow-x-clip">
@@ -136,18 +171,29 @@ export function AndroidShell({
             {/* Strip rápido de bancos (44px touch targets) */}
             <div className="flex items-center gap-2 overflow-x-auto pb-1 max-w-full">
               <BankChip slug="todos" label="Todos" selected={activeBankFilter === "todos"} onClick={() => setActiveBankFilter("todos")} compact />
-              {banks.map((b) => (
-                <BankChip key={b.id} slug={b.slug} monogram={b.monogram} label={b.monogram} selected={activeBankFilter === b.slug} onClick={() => setActiveBankFilter(b.slug)} compact />
-              ))}
+              {banks.map((b) => {
+                const filterKey = getBankFilterKey(b);
+                return (
+                  <BankChip
+                    key={b.id}
+                    slug={b.slug}
+                    monogram={b.monogram}
+                    label={b.monogram}
+                    selected={activeBankFilter === filterKey || activeBankFilter === b.id}
+                    onClick={() => setActiveBankFilter(filterKey)}
+                    compact
+                  />
+                );
+              })}
               <BankChip slug="carteira" label="Carteira" selected={activeBankFilter === "carteira"} onClick={() => setActiveBankFilter("carteira")} compact />
             </div>
 
             {/* Abas segmentadas */}
             <div className="grid grid-cols-3 gap-1 p-1 bg-folio-subtle rounded-xl">
               {([
-                ["expense", `Despesas (${transactions.filter((t) => t.kind === "expense").length})`],
-                ["income", `Receitas (${transactions.filter((t) => t.kind === "income").length})`],
-                ["transfer", "Transf."],
+                ["expense", `Despesas (${tabCounts.expense})`],
+                ["income", `Receitas (${tabCounts.income})`],
+                ["transfer", `Neutros (${tabCounts.neutral})`],
               ] as const).map(([id, label]) => (
                 <button
                   key={id}
@@ -206,8 +252,17 @@ export function AndroidShell({
                           </div>
                         </div>
                       </div>
-                      <span className={`text-sm font-bold tabular-nums shrink-0 ${tx.kind === "income" ? "text-folio-receita" : "text-folio-despesa"}`}>
-                        {tx.kind === "income" ? "+ " : "- "}{formatBRL(tx.amountCents)}
+                      <span
+                        className={`text-sm font-bold tabular-nums shrink-0 ${
+                          tx.kind === "income"
+                            ? "text-folio-receita"
+                            : tx.kind === "expense"
+                              ? "text-folio-despesa"
+                              : "text-folio-text-sec"
+                        }`}
+                      >
+                        {tx.kind === "income" ? "+ " : tx.kind === "expense" ? "- " : ""}
+                        {formatBRL(tx.amountCents)}
                       </span>
                     </button>
                   );

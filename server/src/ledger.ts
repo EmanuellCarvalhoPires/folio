@@ -335,22 +335,27 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
     async listTransactionsRange(userId: string, bookId: string, from?: string, to?: string): Promise<Transaction[]> {
       await assertBookOwner(db, userId, bookId);
       const todayIso = getTodayIso();
-      const [rows, accRows] = await Promise.all([
-        from && to
-          ? db.query<Record<string, unknown>>(
-              "SELECT * FROM transactions WHERE book_id = $1 AND date >= $2 AND date <= $3 ORDER BY date DESC, created_at DESC",
-              [bookId, from, to]
-            )
-          : db.query<Record<string, unknown>>(
-              "SELECT * FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC",
-              [bookId]
-            ),
+      // Carrega todas as transações do livro para parear séries parceladas estornadas em meses futuros e viradas de mês
+      const [rows, accRows, ownerRow] = await Promise.all([
+        db.query<Record<string, unknown>>(
+          "SELECT * FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC",
+          [bookId]
+        ),
         db.query<{ id: string; type: Account["type"] }>("SELECT id, type FROM accounts WHERE book_id = $1", [bookId]),
+        db.get<{ name: string }>(
+          "SELECT u.name FROM books b INNER JOIN users u ON u.id = b.user_id WHERE b.id = $1",
+          [bookId]
+        ),
       ]);
       const mapped = rows.map((r) => mapTransaction(r, todayIso));
       const accTypes = new Map(accRows.map((a) => [String(a.id), a.type]));
-      const scopes = classifyInternalTransfers(mapped, accTypes);
-      return mapped.map((t) => ({ ...t, internalTransferScope: scopes.get(t.id) ?? "none" }));
+      const scopes = classifyInternalTransfers(mapped, accTypes, { ownerName: ownerRow?.name ?? null });
+      const enriched = mapped.map((t) => ({ ...t, internalTransferScope: scopes.get(t.id) ?? "none" }));
+      return enriched.filter((t) => {
+        if (from && t.date < from) return false;
+        if (to && t.date > to) return false;
+        return true;
+      });
     },
 
     async createInvestment(
@@ -1281,18 +1286,14 @@ export function createLedger(db: DbClient, eventBus: AiEventBus, opts?: { clock?
       await db.withTransaction(async (tx) => {
         await assertBookOwner(tx, userId, bookId);
         const row = await tx.get<Record<string, unknown>>(
-          `SELECT t.id, t.kind, a.type as account_type
+          `SELECT t.id, t.kind
            FROM transactions t
-           JOIN accounts a ON a.id = t.account_id
            WHERE t.id = $1 AND t.book_id = $2`,
           [txId, bookId]
         );
         if (!row) throw new LedgerError("Lançamento não encontrado neste livro.", 404);
         if (String(row.kind) === "transfer") {
           throw new LedgerError("Transferências manuais já são tratadas como transferências.", 400);
-        }
-        if (String(row.account_type) === "card") {
-          throw new LedgerError("Compras no cartão não podem ser marcadas como transferência interna.", 400);
         }
         // ADR-0009: permite reclassificar lançamento Open Finance preservando valor, data e descrição imutáveis
         await tx.run("UPDATE transactions SET internal_transfer_override = $1 WHERE id = $2", [override, txId]);

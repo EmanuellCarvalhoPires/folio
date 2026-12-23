@@ -1,5 +1,5 @@
 import {
-  classifyInternalTransfers,
+  analyzeInternalTransfers,
   computeInvoiceCompetenceMonth,
   computeInvoiceCycleDates,
   computeInvoiceCycleKey,
@@ -690,32 +690,46 @@ export async function computeBookState(
   const monthEndIso = getMonthEndIso(year, month);
   const currentCycleKey = todayIso.slice(0, 7);
 
-  const [banksR, accountsR, reservesR, investmentsR, allTxR, invoiceStatesR, ofMappingsR, ofBillsR, recurringRulesR] =
-    await Promise.all([
-      exec.query<Record<string, unknown>>("SELECT * FROM banks WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
-      exec.query<Record<string, unknown>>("SELECT * FROM accounts WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
-      exec.query<Record<string, unknown>>("SELECT * FROM reserves WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
-      exec.query<Record<string, unknown>>("SELECT * FROM investments WHERE book_id = $1 ORDER BY created_at DESC", [bookId]),
-      exec.query<Record<string, unknown>>(
-        "SELECT * FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC",
-        [bookId]
-      ),
-      exec.query<{ card_id: string; cycle_key: string; status: InvoiceStatus }>(
-        "SELECT card_id, cycle_key, status FROM invoice_states"
-      ),
-      exec.query<{ folio_account_id: string; last_balance_cents: number | null }>(
-        "SELECT folio_account_id, last_balance_cents FROM open_finance_mappings WHERE book_id = $1",
-        [bookId]
-      ),
-      exec.query<{ card_id: string; cycle_key: string; due_date: string; total_cents: number }>(
-        "SELECT card_id, cycle_key, due_date, total_cents FROM open_finance_bills WHERE book_id = $1",
-        [bookId]
-      ),
-      exec.query<Record<string, unknown>>(
-        "SELECT * FROM recurring_rules WHERE book_id = $1 AND active = 1 ORDER BY created_at ASC",
-        [bookId]
-      ),
-    ]);
+  const [
+    banksR,
+    accountsR,
+    reservesR,
+    investmentsR,
+    allTxR,
+    invoiceStatesR,
+    ofMappingsR,
+    ofBillsR,
+    recurringRulesR,
+    ownerRow,
+  ] = await Promise.all([
+    exec.query<Record<string, unknown>>("SELECT * FROM banks WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
+    exec.query<Record<string, unknown>>("SELECT * FROM accounts WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
+    exec.query<Record<string, unknown>>("SELECT * FROM reserves WHERE book_id = $1 ORDER BY created_at ASC", [bookId]),
+    exec.query<Record<string, unknown>>("SELECT * FROM investments WHERE book_id = $1 ORDER BY created_at DESC", [bookId]),
+    exec.query<Record<string, unknown>>(
+      "SELECT * FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC",
+      [bookId]
+    ),
+    exec.query<{ card_id: string; cycle_key: string; status: InvoiceStatus }>(
+      "SELECT card_id, cycle_key, status FROM invoice_states"
+    ),
+    exec.query<{ folio_account_id: string; last_balance_cents: number | null }>(
+      "SELECT folio_account_id, last_balance_cents FROM open_finance_mappings WHERE book_id = $1",
+      [bookId]
+    ),
+    exec.query<{ card_id: string; cycle_key: string; due_date: string; total_cents: number }>(
+      "SELECT card_id, cycle_key, due_date, total_cents FROM open_finance_bills WHERE book_id = $1",
+      [bookId]
+    ),
+    exec.query<Record<string, unknown>>(
+      "SELECT * FROM recurring_rules WHERE book_id = $1 AND active = 1 ORDER BY created_at ASC",
+      [bookId]
+    ),
+    exec.get<{ name: string }>(
+      "SELECT u.name FROM books b INNER JOIN users u ON u.id = b.user_id WHERE b.id = $1",
+      [bookId]
+    ),
+  ]);
 
   const banks = banksR.map(mapBank);
   const rawAccounts = accountsR.map(mapAccountRaw);
@@ -725,7 +739,9 @@ export async function computeBookState(
   const rawTransactions = allTxR.map((r) => mapTransaction(r, todayIso));
   const accountTypeById = new Map(rawAccounts.map((a) => [a.id, a.type]));
   const rawAccountById = new Map(rawAccounts.map((a) => [a.id, a]));
-  const internalScopes = classifyInternalTransfers(rawTransactions, accountTypeById);
+  const { scopes: internalScopes, pairedCardRefundIds } = analyzeInternalTransfers(rawTransactions, accountTypeById, {
+    ownerName: ownerRow?.name ?? null,
+  });
   const storedTransactions = rawTransactions.map((t) => ({
     ...t,
     internalTransferScope: internalScopes.get(t.id) ?? "none",
@@ -803,9 +819,11 @@ export async function computeBookState(
         if (isLegacyPaidCycle(tx)) continue;
         if (tx.kind === "expense") {
           if (tx.refunded && !hasLinkedRefund.has(tx.id)) continue;
+          if (tx.internalTransferScope === "offset" || tx.internalTransferScope === "same_bank") continue;
           if (tx.recurrenceGroupId && tx.status === "pending") continue;
           charges += tx.amountCents;
         } else if (tx.kind === "income") {
+          if (pairedCardRefundIds.has(tx.id) || tx.internalTransferScope === "same_bank") continue;
           credits += tx.amountCents;
         }
       }
@@ -864,12 +882,14 @@ export async function computeBookState(
     let legacyRefunded = 0;
     for (const tx of cycleTxs) {
       if (tx.kind === "expense") {
-        if (tx.refunded && !hasLinkedRefund.has(tx.id)) {
+        const isOffsetOrNeutral = tx.internalTransferScope === "offset" || tx.internalTransferScope === "same_bank";
+        if ((tx.refunded && !hasLinkedRefund.has(tx.id)) || isOffsetOrNeutral) {
           legacyRefunded += tx.amountCents;
         } else {
           grossCharges += tx.amountCents;
         }
       } else if (tx.kind === "income") {
+        if (pairedCardRefundIds.has(tx.id) || tx.internalTransferScope === "same_bank") continue;
         credits += tx.amountCents;
       }
     }
@@ -909,10 +929,12 @@ export async function computeBookState(
     for (const tx of cycleTxs) {
       const isManualForecast = isOpenFinanceCard && tx.source !== "open_finance";
       if (tx.kind === "expense") {
-        if (tx.refunded && !hasLinkedRefund.has(tx.id)) continue;
+        const isOffsetOrNeutral = tx.internalTransferScope === "offset" || tx.internalTransferScope === "same_bank";
+        if ((tx.refunded && !hasLinkedRefund.has(tx.id)) || isOffsetOrNeutral) continue;
         if (isManualForecast) manualGross += tx.amountCents;
         else officialGross += tx.amountCents;
       } else if (tx.kind === "income") {
+        if (pairedCardRefundIds.has(tx.id) || tx.internalTransferScope === "same_bank") continue;
         if (isManualForecast) manualCredits += tx.amountCents;
         else officialCredits += tx.amountCents;
       }

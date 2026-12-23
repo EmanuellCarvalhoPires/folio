@@ -6,6 +6,8 @@ import {
   buildAllocationDonut,
   buildMonthTableView,
   computeNextInternalTransferOverride,
+  getModeGroupKey,
+  getModeLabel,
   nextSortLevels,
 } from "./monthView.ts";
 
@@ -68,7 +70,7 @@ function makeTx(overrides: Partial<Transaction>): Transaction {
 }
 
 describe("monthView (módulo puro in-process extraído de MesScreen)", () => {
-  it("neutraliza cross_bank em Minhas Finanças (all) mas mantém visível no Banco individual (bank)", () => {
+  it("neutraliza cross_bank, same_bank e offset tanto em Minhas Finanças (all) quanto no Banco individual (bank)", () => {
     const txs: Transaction[] = [
       makeTx({ id: "tx_exp", accountId: "acc_nu", kind: "expense", description: "Mercado", amountCents: 12_000 }),
       makeTx({
@@ -112,6 +114,11 @@ describe("monthView (módulo puro in-process extraído de MesScreen)", () => {
       "Em Minhas Finanças, cross_bank e same_bank saem de Despesas"
     );
     assert.equal(allView.negativeAccounts.length, 1);
+    assert.equal(allView.expenseCents, 12_000);
+    assert.deepEqual(
+      allView.tableNeutralTxs.map((t) => t.id),
+      ["tx_cross", "tx_same"]
+    );
 
     const bankView = buildMonthTableView({
       banks,
@@ -129,10 +136,159 @@ describe("monthView (módulo puro in-process extraído de MesScreen)", () => {
     assert.equal(bankView.viewScope, "bank");
     assert.deepEqual(
       bankView.filtered.map((t) => t.id),
-      ["tx_cross", "tx_exp"],
-      "No Banco individual, cross_bank volta a aparecer e same_bank segue neutro"
+      ["tx_exp"],
+      "No Banco individual, cross_bank e same_bank permanecem neutralizados"
     );
-    assert.equal(bankView.groupedRows.length, 2);
+    assert.equal(bankView.expenseCents, 12_000);
+    assert.equal(bankView.tableNeutralTxs.length, 2);
+    assert.equal(bankView.groupedRows.length, 1);
+  });
+
+  it("calcula totais consistentes com estornos de cartão, investimentos, cross_bank e estorno manual parcial sem vazamento", () => {
+    const txs: Transaction[] = [
+      makeTx({ id: "tx_sal", accountId: "acc_nu", kind: "income", description: "Salário", amountCents: 500_000 }),
+      // Estorno Open Finance de cartão neutralizado (offset) -> Neutros, não entra em Receitas nem abate outras despesas
+      makeTx({
+        id: "tx_of_card_ref",
+        accountId: "acc_nu",
+        kind: "income",
+        description: "MERCADOLIVRE*MERCADOLIVRE",
+        amountCents: 217_547,
+        refundOfTransactionId: "open_finance_credit",
+        source: "open_finance",
+        internalTransferScope: "offset",
+      }),
+      // Investimento neutralizado (same_bank) -> Neutros
+      makeTx({
+        id: "tx_inv",
+        accountId: "acc_nu",
+        kind: "expense",
+        description: "Compra de Renda Variável",
+        amountCents: 100_000,
+        source: "open_finance",
+        internalTransferScope: "same_bank",
+      }),
+      // Transferência cross_bank -> Neutros em Minhas Finanças e no banco individual
+      makeTx({
+        id: "tx_cross_in",
+        accountId: "acc_nu",
+        kind: "income",
+        description: "Transferência Recebida|EMANUELL CARVALHO PIRES",
+        amountCents: 80_000,
+        isPix: true,
+        source: "open_finance",
+        internalTransferScope: "cross_bank",
+      }),
+      // Estorno manual parcial: compra R$ 300 - estorno parcial R$ 100 = R$ 200 em Despesas e R$ 0 em Receitas
+      makeTx({
+        id: "tx_buy_300",
+        accountId: "acc_nu",
+        kind: "expense",
+        description: "Compra Parcelada",
+        amountCents: 30_000,
+        refunded: false,
+      }),
+      makeTx({
+        id: "tx_part_ref_100",
+        accountId: "acc_nu",
+        kind: "income",
+        description: "Estorno parcial",
+        amountCents: 10_000,
+        refundOfTransactionId: "tx_buy_300",
+      }),
+      // Despesa legada estornada sem crédito vinculado: visível riscada, mas NÃO soma em expenseCents
+      makeTx({
+        id: "tx_legacy_ref",
+        accountId: "acc_nu",
+        kind: "expense",
+        description: "Compra estornada legada",
+        amountCents: 15_000,
+        refunded: true,
+      }),
+      // Estorno de cartão Open Finance revertido manualmente com override = "normal" -> aparece em Despesas e abate expenseCents
+      makeTx({
+        id: "tx_card_ref_reverted",
+        accountId: "acc_nu",
+        kind: "income",
+        description: "Estorno Uber revertido",
+        amountCents: 2_500,
+        refundOfTransactionId: "open_finance_credit",
+        source: "open_finance",
+        internalTransferScope: "none",
+        internalTransferOverride: "normal",
+      }),
+    ];
+
+    assert.equal(getModeLabel(txs[1]), "Anulado / Estorno");
+    assert.equal(getModeGroupKey(txs[1]), "Anulado / Estorno");
+    assert.equal(getModeLabel(txs[5]), "Estorno");
+    assert.equal(getModeGroupKey(txs[5]), "Estorno");
+    assert.equal(getModeLabel(txs[7]), "Estorno");
+
+    for (const activeBankFilter of ["todos", "nubank"] as const) {
+      const incView = buildMonthTableView({
+        banks,
+        accounts,
+        categories,
+        transactions: txs,
+        activeBankFilter,
+        includePending: true,
+        selectedFilters: [],
+        query: "",
+        section: "income",
+        sortLevels: [{ col: "date", dir: "desc" }],
+        groupDepth: 0,
+      });
+      assert.equal(incView.incomeCents, 500_000, `Receitas em ${activeBankFilter} sem vazamento`);
+      assert.equal(incView.expenseCents, 17_500, `Despesas em ${activeBankFilter}: 300 - 100 - 25 = 175`);
+      assert.deepEqual(
+        incView.filtered.map((t) => t.id),
+        ["tx_sal"],
+        `Aba Receitas em ${activeBankFilter} exclui estornos e neutros`
+      );
+
+      const expView = buildMonthTableView({
+        banks,
+        accounts,
+        categories,
+        transactions: txs,
+        activeBankFilter,
+        includePending: true,
+        selectedFilters: [],
+        query: "",
+        section: "expense",
+        sortLevels: [{ col: "date", dir: "desc" }],
+        groupDepth: 0,
+      });
+      assert.deepEqual(
+        expView.filtered.map((t) => t.id).sort(),
+        ["tx_buy_300", "tx_card_ref_reverted", "tx_legacy_ref", "tx_part_ref_100"],
+        `Aba Despesas em ${activeBankFilter} exibe estorno parcial e estorno revertido (não somem de todas as abas)`
+      );
+      assert.deepEqual(
+        expView.tableExpenseTxs.map((t) => t.id).sort(),
+        ["tx_buy_300", "tx_card_ref_reverted", "tx_legacy_ref", "tx_part_ref_100"]
+      );
+
+      const neutralView = buildMonthTableView({
+        banks,
+        accounts,
+        categories,
+        transactions: txs,
+        activeBankFilter,
+        includePending: true,
+        selectedFilters: [],
+        query: "",
+        section: "transfer",
+        sortLevels: [{ col: "date", dir: "desc" }],
+        groupDepth: 0,
+      });
+      assert.deepEqual(
+        neutralView.filtered.map((t) => t.id).sort(),
+        ["tx_cross_in", "tx_inv", "tx_of_card_ref"],
+        `Aba Neutros em ${activeBankFilter} contém offset, same_bank e cross_bank`
+      );
+    }
   });
 
   it("calcula override de Lançamento neutro e ordenação multi-nível de forma pura", () => {
@@ -141,7 +297,7 @@ describe("monthView (módulo puro in-process extraído de MesScreen)", () => {
         { kind: "expense", internalTransferScope: "none", internalTransferOverride: null },
         "all"
       ),
-      "internal"
+      "same_bank"
     );
     assert.equal(
       computeNextInternalTransferOverride(
@@ -154,6 +310,13 @@ describe("monthView (módulo puro in-process extraído de MesScreen)", () => {
       computeNextInternalTransferOverride(
         { kind: "expense", internalTransferScope: "cross_bank", internalTransferOverride: null },
         "all"
+      ),
+      "normal"
+    );
+    assert.equal(
+      computeNextInternalTransferOverride(
+        { kind: "expense", internalTransferScope: "cross_bank", internalTransferOverride: null },
+        "bank"
       ),
       "normal"
     );

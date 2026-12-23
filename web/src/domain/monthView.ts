@@ -129,6 +129,11 @@ export interface MonthTableView {
   negativeAccounts: Account[];
   bankScopedAllStatus: Transaction[];
   tableBaseTransactions: Transaction[];
+  tableIncomeTxs: Transaction[];
+  tableExpenseTxs: Transaction[];
+  tableNeutralTxs: Transaction[];
+  incomeCents: number;
+  expenseCents: number;
   filtered: Transaction[];
   groupedRows: MonthRowGroup[];
 }
@@ -158,6 +163,7 @@ export function getModeLabel(tx: Transaction): string {
   if (tx.internalTransferScope === "offset") return "Anulado / Estorno";
   if (tx.internalTransferScope === "cross_bank") return "Transf. entre contas";
   if (tx.internalTransferScope === "same_bank") return "Transf. interna";
+  if (tx.refundOfTransactionId) return "Estorno";
   if (tx.isPix) return "Pix";
   if (tx.installmentNumber && tx.installmentTotal) return `Parcela ${tx.installmentNumber}/${tx.installmentTotal}`;
   if (tx.recurrenceGroupId) return "Recorrência";
@@ -169,6 +175,7 @@ export function getModeLabel(tx: Transaction): string {
 export function getModeGroupKey(tx: Transaction): string {
   if (tx.internalTransferScope === "offset") return "Anulado / Estorno";
   if (isInternalTransferTx(tx)) return "Transferência interna";
+  if (tx.refundOfTransactionId) return "Estorno";
   if (tx.isPix) return "Pix";
   if (tx.installmentNumber && tx.installmentTotal) return "Parcelamento";
   if (tx.recurrenceGroupId) return "Recorrência";
@@ -178,8 +185,8 @@ export function getModeGroupKey(tx: Transaction): string {
 }
 
 /**
- * Calcula o próximo override de Lançamento neutro ao clicar no botão de neutralizar/restaurar
- * na visão atual ("all" = Minhas Finanças, "bank" = Banco individual).
+ * Calcula o próximo override de Lançamento neutro ao clicar no botão de neutralizar/restaurar.
+ * Transferências internas e neutros valem tanto em Minhas Finanças quanto no Banco individual.
  */
 export function computeNextInternalTransferOverride(
   tx: Pick<Transaction, "kind" | "internalTransferScope" | "internalTransferOverride">,
@@ -191,7 +198,7 @@ export function computeNextInternalTransferOverride(
       ? null
       : "normal";
   }
-  return viewScope === "bank" ? "same_bank" : "internal";
+  return "same_bank";
 }
 
 /**
@@ -380,6 +387,35 @@ export function buildMonthTableView(input: MonthTableViewInput): MonthTableView 
   const viewScope: TransactionViewScope =
     activeBankFilter !== "todos" || bankFilters.length === 1 ? "bank" : "all";
 
+  const hasLinkedRefund = new Set<string>();
+  for (const t of transactions) {
+    if (t.refundOfTransactionId) hasLinkedRefund.add(t.refundOfTransactionId);
+  }
+
+  const tableIncomeTxs = tableBaseTransactions.filter(
+    (t) => t.kind === "income" && !t.refundOfTransactionId && !isTransactionNeutralizedInView(t, viewScope)
+  );
+  const tableExpenseTxs = tableBaseTransactions.filter(
+    (t) =>
+      !isTransactionNeutralizedInView(t, viewScope) &&
+      (t.kind === "expense" || (t.kind === "income" && Boolean(t.refundOfTransactionId)))
+  );
+  const tableNeutralTxs = tableBaseTransactions.filter((t) => isTransactionNeutralizedInView(t, viewScope));
+
+  const incomeCents = tableIncomeTxs.reduce((s, t) => s + t.amountCents, 0);
+  let grossExpenseCents = 0;
+  let refundCreditsCents = 0;
+  for (const t of tableBaseTransactions) {
+    if (isTransactionNeutralizedInView(t, viewScope)) continue;
+    if (t.kind === "expense") {
+      if (t.refunded && !hasLinkedRefund.has(t.id)) continue;
+      grossExpenseCents += t.amountCents;
+    } else if (t.kind === "income" && t.refundOfTransactionId) {
+      refundCreditsCents += t.amountCents;
+    }
+  }
+  const expenseCents = Math.max(0, grossExpenseCents - refundCreditsCents);
+
   const wantsTransfers = selectedFilters.includes("mod:transferencia");
   const filtered = tableBaseTransactions
     .filter((t) => {
@@ -388,10 +424,10 @@ export function buildMonthTableView(input: MonthTableViewInput): MonthTableView 
         return isNeutralized;
       }
       if (section === "income") {
-        return t.kind === "income" && !isNeutralized;
+        return t.kind === "income" && !t.refundOfTransactionId && !isNeutralized;
       }
       if (section === "expense") {
-        return t.kind === "expense" && !isNeutralized;
+        return !isNeutralized && (t.kind === "expense" || (t.kind === "income" && Boolean(t.refundOfTransactionId)));
       }
       return true;
     })
@@ -446,6 +482,11 @@ export function buildMonthTableView(input: MonthTableViewInput): MonthTableView 
     negativeAccounts,
     bankScopedAllStatus,
     tableBaseTransactions,
+    tableIncomeTxs,
+    tableExpenseTxs,
+    tableNeutralTxs,
+    incomeCents,
+    expenseCents,
     filtered,
     groupedRows,
   };

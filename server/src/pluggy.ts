@@ -483,10 +483,11 @@ function normalizePluggyAccount(acc: PluggyAccountPayload, itemId: string): Open
 }
 
 const BILL_PAYMENT_REGEX =
-  /\b(pagamento\s+(recebido|de\s+fatura|fatura|efetuado|cartao)|pagto\s+fatura|credit\s+card\s+payment|bill\s+payment)\b/i;
+  /\b(pagamento\s+(recebido|de\s+fatura|da\s+fatura|fatura|efetuado|cartao|debito\s+automatico|em\s+conta|pix|boleto|internet)|pagto\s+(da\s+|de\s+)?fatura|pgto\s+(da\s+|de\s+)?fatura|debito\s+automatico|credit\s+card\s+payment|bill\s+payment)\b/i;
 
 function isCreditCardBillPayment(tx: PluggyTransactionPayload): boolean {
-  const desc = `${tx.description || ""} ${tx.descriptionRaw || ""} ${tx.category || ""}`;
+  const raw = `${tx.description || ""} ${tx.descriptionRaw || ""} ${tx.category || ""}`;
+  const desc = raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   return BILL_PAYMENT_REGEX.test(desc);
 }
 
