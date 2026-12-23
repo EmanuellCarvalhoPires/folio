@@ -1,8 +1,8 @@
 node_modules/
 dist/
 build/
-data/*.sqlite
-data/*.sqlite-*
+**/data/*.sqlite
+**/data/*.sqlite-*
 .env
 .env.local
 *.log
